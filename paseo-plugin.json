@@ -1,0 +1,23 @@
+{
+  "id": "antigravitly",
+  "name": "Antigravitly",
+  "description": "Multi-account Google Antigravity & Gemini Web harness for Paseo with native local file/shell tools, live per-account 5h/weekly quotas, automatic Gem & agy setup, zero-clutter chat cleanup, and local Gem gateway sync for Codex, Pi, and OpenCode.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hero.png",
+    "assets/accounts.png",
+    "assets/quotas.png",
+    "assets/gateway.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.22.2"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

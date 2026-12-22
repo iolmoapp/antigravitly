@@ -1,0 +1,603 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  agyCancelLoginRpc,
+  agyCompleteLoginRpc,
+  agyDisconnectRpc,
+  agyRefreshLoginRpc,
+  agySetActiveAccountRpc,
+  agyStartLoginRpc,
+  agyUsageRpc,
+  clearSessionHistoryRpc,
+  connectBrowserAccountsRpc,
+  disconnectAccountRpc,
+  ensureDepsRpc,
+  envStatusRpc,
+  gatewayRestartRpc,
+  gatewayRevealKeyRpc,
+  gatewaySelectAccountRpc,
+  gatewayStartRpc,
+  gatewayStatusRpc,
+  gatewayStopRpc,
+  getAccountUsageRpc,
+  getProfileScanRpc,
+  importCurlAccountRpc,
+  inspectCurlRpc,
+  listAccountsRpc,
+  listBrowsersRpc,
+  listHarnessesRpc,
+  PROVIDER_ID,
+  reconnectAccountRpc,
+  refreshAccountRpc,
+  removeAccountRpc,
+  scanBrowserProfileRpc,
+  setDefaultAccountRpc,
+  setDefaultHarnessRpc,
+  syncHarnessesRpc,
+  testHarnessEndpointRpc,
+  unsyncHarnessRpc,
+  updateAccountRpc,
+  updateSettingsRpc,
+  type AccountSummary,
+} from "./shared/contracts";
+import { isGeminiWebHarnessModel } from "./shared/models";
+import { createAccountManager } from "./server/accounts";
+import { createAntigravityManager } from "./server/antigravity";
+import { discoverInstalledBrowsers, normalizeHostPlatform } from "./server/browsers";
+import { AntigravitlyError } from "./server/errors";
+import { createGatewayManager } from "./server/gateway";
+import { checkGemHealth, ensureGemInstalled } from "./server/gem";
+import { createHarnessManager } from "./server/harnesses";
+import { createAntigravitlyProvider } from "./server/provider";
+import { createSettingsStore, resolvePluginDataRoot } from "./server/settings";
+import {
+  createAntigravitlyUsageSource,
+  createExtraAntigravityUsageSource,
+} from "./server/usage-source";
+
+export default function contribute(server: PluginServerContext) {
+  const dataRoot = resolvePluginDataRoot();
+  const settingsStore = createSettingsStore(dataRoot);
+  const accounts = createAccountManager(dataRoot, settingsStore);
+  const antigravity = createAntigravityManager(dataRoot, settingsStore);
+  const gateway = createGatewayManager(dataRoot, settingsStore, accounts);
+  const harnesses = createHarnessManager(settingsStore, gateway);
+  async function ensureGatewayAutoStarted(): Promise<void> {
+    const settings = await settingsStore.read();
+    if (!settings.gatewayAutoStart) return;
+    const status = await gateway.getStatus().catch(() => null);
+    if (status?.running) return;
+    const active = await accounts.getActiveAccountSessionPaths();
+    if (!active) return;
+    await gateway.start();
+    await harnesses.resyncEnabledIfAuto();
+  }
+
+  const provider = createAntigravitlyProvider(
+    accounts,
+    settingsStore,
+    join(dataRoot, "sessions"),
+    {
+      onAccountsRecovered: () => {
+        void ensureGatewayAutoStarted().catch(() => {});
+      },
+    },
+  );
+  const geminiWebUsageSource = createAntigravitlyUsageSource(
+    accounts,
+    provider.getAgentAccountId,
+  );
+  const extraAgyUsageSource = createExtraAntigravityUsageSource(accounts, antigravity);
+  const activeAgyAccountByAgentId = new Map<string, string>();
+
+  server.registerProvider(provider.registration);
+  server.registerUsageSource(geminiWebUsageSource);
+  server.registerUsageSource(extraAgyUsageSource);
+
+  async function resolveEffectiveAgyAccountId(
+    requestedId: string | null | undefined,
+  ): Promise<string | null> {
+    const [{ accounts: all }, settings] = await Promise.all([
+      accounts.list(),
+      settingsStore.read(),
+    ]);
+    const preferredId = (requestedId ?? "").trim() || settings.activeAgyAccountId;
+    if (preferredId) {
+      const match = all.find((a) => a.id === preferredId);
+      if (match) return match.id;
+    }
+    for (const acc of all) {
+      const link = await antigravity.resolveLinkForAccount(acc);
+      if (link.mode === "system" && link.connected) return acc.id;
+    }
+    return null;
+  }
+
+  async function hydrateAccountWithAgy(account: AccountSummary): Promise<AccountSummary> {
+    const link = await antigravity.resolveLinkForAccount(account);
+    return { ...account, antigravity: link };
+  }
+
+  async function requireAccountById(id: string): Promise<AccountSummary> {
+    const { accounts: all } = await accounts.list();
+    const match = all.find((a) => a.id === id);
+    if (!match) {
+      throw new AntigravitlyError("ACCOUNT_NOT_FOUND", "Account not found.");
+    }
+    return match;
+  }
+
+  // Routes Antigravity (`agy`), Gemini (`antigravitly`), and Pi/OpenCode/Codex Gemini Web sessions
+  // to their selected account and passes session account locators for single-account Usage popovers.
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+    if (request.provider === PROVIDER_ID) {
+      const metaId =
+        typeof request.metadata?.["antigravitly.webAccountId"] === "string"
+          ? request.metadata["antigravitly.webAccountId"].trim()
+          : "";
+      const { defaultAccountId } = await accounts.list();
+      const targetAccountId =
+        metaId || provider.getAgentAccountId(request.agentId) || defaultAccountId || "";
+      if (targetAccountId) {
+        provider.setAgentAccountId(request.agentId, targetAccountId);
+      }
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          ANTIGRAVITLY_AGENT_ID: request.agentId,
+          ...(targetAccountId ? { ANTIGRAVITLY_ACCOUNT_ID: targetAccountId } : {}),
+        },
+      };
+    }
+
+    if (
+      request.provider === "pi" ||
+      request.provider === "opencode" ||
+      request.provider === "codex"
+    ) {
+      const metaId =
+        typeof request.metadata?.["antigravitly.webAccountId"] === "string"
+          ? request.metadata["antigravitly.webAccountId"].trim()
+          : "";
+      if (metaId) {
+        await gateway.syncAccountCredentialsById(metaId).catch(() => {});
+      }
+      return;
+    }
+
+    if (request.provider !== "antigravity") return;
+    const sessionRequestedId =
+      typeof request.metadata?.["antigravitly.agyAccountId"] === "string"
+        ? request.metadata["antigravitly.agyAccountId"].trim()
+        : "";
+    const settings = await settingsStore.read();
+    const targetAccountId = sessionRequestedId || settings.activeAgyAccountId;
+    const effectiveAgyId = await resolveEffectiveAgyAccountId(sessionRequestedId);
+    if (effectiveAgyId) {
+      activeAgyAccountByAgentId.set(request.agentId, effectiveAgyId);
+    }
+    if (!targetAccountId) return;
+
+    const all = (await accounts.list()).accounts;
+    const match = all.find((a) => a.id === targetAccountId);
+    if (!match) return;
+    const link = await antigravity.resolveLinkForAccount(match);
+    if (link.mode !== "isolated" || !link.connected) return;
+
+    const isolatedHome = await antigravity.getIsolatedHomeIfActive(match.id);
+    if (!isolatedHome) return;
+
+    const isolatedGeminiDir = join(isolatedHome, ".gemini");
+    // If SKILLsly or MCPsly already configured a `--gemini-dir` shadow before this hook ran,
+    // merge their `config/` with this isolated account's `antigravity-cli` OAuth token.
+    let existingGeminiDir = request.env?.PASEO_AGY_GEMINI_DIR?.trim() || "";
+    if (!existingGeminiDir && Array.isArray(request.wrap)) {
+      const idx = request.wrap.indexOf("--gemini-dir");
+      if (idx >= 0 && typeof request.wrap[idx + 1] === "string") {
+        existingGeminiDir = request.wrap[idx + 1]!.trim();
+      }
+    }
+
+    const extraEnv: Record<string, string> = {
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      PASEO_AGY_REAL_HOME: homedir(),
+      PASEO_AGY_AUTH_GEMINI_DIR: isolatedGeminiDir,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    };
+
+    if (existingGeminiDir) {
+      const mergedGemini = await antigravity
+        .prepareSessionGeminiDir(request.agentId, isolatedHome, existingGeminiDir)
+        .catch(() => isolatedGeminiDir);
+      extraEnv.PASEO_AGY_GEMINI_DIR = mergedGemini;
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          ...extraEnv,
+        },
+      };
+    }
+
+    // If no sibling plugin attached a wrap yet (Antigravitly runs before SKILLsly/MCPsly),
+    // install our cooperative wrap launcher so any later PASEO_AGY_GEMINI_DIR set by SKILLsly
+    // is merged with this isolated account's OAuth token at launch time.
+    if (!request.wrap) {
+      const { nodeBin, wrapScript } = await antigravity.ensureAgyWrapLauncher();
+      const mergedDir = antigravity.mergedSessionGeminiDirPath(request.agentId);
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          ...extraEnv,
+        },
+        wrap: [
+          nodeBin,
+          wrapScript,
+          "--auth-gemini-dir",
+          isolatedGeminiDir,
+          "--merged-dir",
+          mergedDir,
+        ],
+      };
+    }
+
+    return {
+      ...request,
+      env: {
+        ...request.env,
+        ...extraEnv,
+      },
+    };
+  });
+
+  // Sync the gateway credentials right before each Pi / OpenCode / Codex turn that targets a Gemini Web model
+  // so per-session account choices take effect immediately even on already-running agents.
+  const removeTurnBeforeHook = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+    if (
+      agent.provider !== "pi" &&
+      agent.provider !== "opencode" &&
+      agent.provider !== "codex"
+    ) {
+      return;
+    }
+    const snap = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+    const activeModel = snap?.agent.model ?? snap?.agent.runtimeInfo?.model ?? null;
+    if (!isGeminiWebHarnessModel(agent.provider, activeModel)) return;
+    const metaId =
+      typeof agent.metadata?.["antigravitly.webAccountId"] === "string"
+        ? agent.metadata["antigravitly.webAccountId"].trim()
+        : "";
+    const { defaultAccountId } = await accounts.list();
+    const targetAccountId = metaId || defaultAccountId || "";
+    if (targetAccountId) {
+      await gateway.syncAccountCredentialsById(targetAccountId).catch(() => {});
+    }
+  });
+
+  // Stamp which account actually executed each completed turn so Forkly's warm-cache countdown
+  // stays consistent across Antigravity, Gemini, and Pi/OpenCode/Codex Gemini Web account switches.
+  const removeTurnAfterHook = server.addHook(
+    "agent.turn.after",
+    async ({ agent, outcome }, { paseo }) => {
+      if (outcome.kind !== "completed") return;
+      if (agent.provider === PROVIDER_ID) {
+        const metaId =
+          typeof agent.metadata?.["antigravitly.webAccountId"] === "string"
+            ? agent.metadata["antigravitly.webAccountId"].trim()
+            : "";
+        const { defaultAccountId } = await accounts.list();
+        const executedId =
+          provider.getAgentAccountId(agent.id) || metaId || defaultAccountId || "";
+        if (!executedId) return;
+        await paseo.agents
+          .ref(agent.id)
+          .setMetadata({ "antigravitly.lastTurnAccountId": executedId })
+          .catch(() => {});
+        return;
+      }
+
+      if (
+        agent.provider === "pi" ||
+        agent.provider === "opencode" ||
+        agent.provider === "codex"
+      ) {
+        const snap = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+        const activeModel = snap?.agent.model ?? snap?.agent.runtimeInfo?.model ?? null;
+        if (!isGeminiWebHarnessModel(agent.provider, activeModel)) return;
+        const metaId =
+          typeof agent.metadata?.["antigravitly.webAccountId"] === "string"
+            ? agent.metadata["antigravitly.webAccountId"].trim()
+            : "";
+        const { defaultAccountId } = await accounts.list();
+        const executedId = metaId || defaultAccountId || "";
+        if (!executedId) return;
+        await paseo.agents
+          .ref(agent.id)
+          .setMetadata({ "antigravitly.lastTurnAccountId": executedId })
+          .catch(() => {});
+        return;
+      }
+
+      if (agent.provider === "antigravity") {
+        const metaId =
+          typeof agent.metadata?.["antigravitly.agyAccountId"] === "string"
+            ? agent.metadata["antigravitly.agyAccountId"].trim()
+            : "";
+        const executedId =
+          activeAgyAccountByAgentId.get(agent.id) ||
+          (await resolveEffectiveAgyAccountId(metaId));
+        if (!executedId) return;
+        await paseo.agents
+          .ref(agent.id)
+          .setMetadata({ "antigravitly.lastTurnAccountId": executedId })
+          .catch(() => {});
+      }
+    },
+  );
+
+  const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
+    activeAgyAccountByAgentId.delete(agent.id);
+    provider.clearAgentAccountId(agent.id);
+  });
+
+  const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) => {
+    await antigravity.cleanupSessionGeminiDir(agent.id);
+  });
+
+  // Sync active account credentials to the local gateway and resync enabled harnesses on change.
+  const stopAccountWatch = accounts.onChange(() => {
+    void gateway
+      .onActiveAccountChanged()
+      .then((wasRunning) => {
+        if (wasRunning) return harnesses.resyncEnabledIfAuto();
+      })
+      .catch(() => {});
+  });
+
+  // Auto-install gem CLI (~/.local/bin/gem) and agy (if missing), recover expired browser
+  // accounts, and start the embedded Gem gateway automatically on plugin boot.
+  void settingsStore
+    .read()
+    .then(async (settings) => {
+      await ensureGemInstalled(dataRoot).catch(() => {});
+      void antigravity.ensureInstalled().catch(() => {});
+
+      let active = await accounts.getActiveAccountSessionPaths();
+      if (!active) {
+        await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
+        active = await accounts.getActiveAccountSessionPaths();
+      }
+      if (!settings.gatewayAutoStart || !active) return;
+      await gateway.start();
+      await harnesses.resyncEnabledIfAuto();
+    })
+    .catch((err: unknown) => {
+      console.error(
+        "[antigravitly] Auto-start gateway skipped:",
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+
+  server.handle(envStatusRpc, async () => {
+    const settings = await settingsStore.read();
+    const [health, agyHealth] = await Promise.all([
+      checkGemHealth(dataRoot, settings.gemBinaryPath),
+      antigravity.checkHealth(),
+    ]);
+    return { health, agyHealth, settings };
+  });
+
+  server.handle(ensureDepsRpc, async () => {
+    const settings = await settingsStore.read();
+    const [health, agyHealth] = await Promise.all([
+      checkGemHealth(dataRoot, settings.gemBinaryPath),
+      antigravity.ensureInstalled(),
+    ]);
+    return { health, agyHealth, settings };
+  });
+
+  server.handle(updateSettingsRpc, async (input) => {
+    const settings = await settingsStore.update(input);
+    const [health, agyHealth] = await Promise.all([
+      checkGemHealth(dataRoot, settings.gemBinaryPath),
+      antigravity.checkHealth(),
+    ]);
+    if (input.piWireApi !== undefined) {
+      await harnesses.resyncEnabledIfAuto().catch(() => {});
+    }
+    return { health, agyHealth, settings };
+  });
+
+  server.handle(listBrowsersRpc, async () => {
+    const browsers = await discoverInstalledBrowsers();
+    return {
+      platform: normalizeHostPlatform(process.platform),
+      browsers,
+    };
+  });
+
+  server.handle(scanBrowserProfileRpc, ({ browser, profileDir }) =>
+    accounts.scanBrowserProfile(browser, profileDir),
+  );
+
+  server.handle(getProfileScanRpc, ({ browser, profileDir }) =>
+    accounts.getProfileScan(browser, profileDir),
+  );
+
+  server.handle(listAccountsRpc, async () => {
+    const [{ accounts: list, defaultAccountId }, settings] = await Promise.all([
+      accounts.list(),
+      settingsStore.read(),
+    ]);
+    const hydrated = await Promise.all(list.map(hydrateAccountWithAgy));
+    return {
+      accounts: hydrated,
+      defaultAccountId,
+      activeAgyAccountId: settings.activeAgyAccountId,
+    };
+  });
+
+  server.handle(connectBrowserAccountsRpc, async (input) => {
+    const connected = await accounts.connectBrowserAccounts(input);
+    const hydrated = await Promise.all(connected.map(hydrateAccountWithAgy));
+    return { accounts: hydrated };
+  });
+
+  server.handle(inspectCurlRpc, ({ rawInput }) => accounts.inspectCurl(rawInput));
+
+  server.handle(importCurlAccountRpc, async (input) => {
+    const account = await accounts.importCurlAccount(input);
+    return { account: await hydrateAccountWithAgy(account) };
+  });
+
+  server.handle(refreshAccountRpc, async ({ id }) => {
+    const account = await accounts.refresh(id);
+    return { account: await hydrateAccountWithAgy(account) };
+  });
+
+  server.handle(reconnectAccountRpc, async ({ id }) => {
+    const account = await accounts.reconnect(id);
+    return { account: await hydrateAccountWithAgy(account) };
+  });
+
+  server.handle(setDefaultAccountRpc, async ({ id }) => {
+    const defaultAccountId = await accounts.setDefault(id);
+    return { defaultAccountId };
+  });
+
+  server.handle(updateAccountRpc, async ({ id, label, defaultModelId }) => {
+    const account = await accounts.update(id, { label, defaultModelId });
+    return { account: await hydrateAccountWithAgy(account) };
+  });
+
+  server.handle(disconnectAccountRpc, ({ id }) => accounts.disconnect(id));
+
+  server.handle(removeAccountRpc, async ({ id }) => {
+    await antigravity.disconnectAccount(id).catch(() => {});
+    return accounts.remove(id);
+  });
+
+  server.handle(getAccountUsageRpc, ({ id, force }) => accounts.getUsage(id, { force }));
+
+  // Antigravity (`agy`) multi-account RPC handlers
+  server.handle(agyStartLoginRpc, async ({ accountId }) => {
+    const account = await requireAccountById(accountId);
+    return antigravity.startLogin(account.id, account.email);
+  });
+
+  server.handle(agyCompleteLoginRpc, ({ accountId, codeOrUrl }) =>
+    antigravity.completeLogin(accountId, codeOrUrl),
+  );
+
+  server.handle(agyCancelLoginRpc, async ({ accountId }) => {
+    await antigravity.cancelLogin(accountId);
+    return { accepted: true as const };
+  });
+
+  server.handle(agyDisconnectRpc, async ({ accountId }) => {
+    await antigravity.disconnectAccount(accountId);
+    return { accepted: true as const };
+  });
+
+  server.handle(agyUsageRpc, async ({ accountId, force }) => {
+    const account = await requireAccountById(accountId);
+    return antigravity.getUsage(account, { force });
+  });
+
+  server.handle(agySetActiveAccountRpc, async ({ accountId }) => {
+    if (accountId !== null) {
+      const account = await requireAccountById(accountId);
+      const link = await antigravity.resolveLinkForAccount(account);
+      if (!link.connected) {
+        throw new AntigravitlyError(
+          "SESSION_EXPIRED",
+          "Connect Antigravity on this account before setting it as active.",
+        );
+      }
+      // Choosing the system-linked account resets to null so default host behavior stays untouched.
+      const nextValue = link.mode === "system" ? null : accountId;
+      await settingsStore.update({ activeAgyAccountId: nextValue });
+      return { activeAgyAccountId: nextValue };
+    }
+    await settingsStore.update({ activeAgyAccountId: null });
+    return { activeAgyAccountId: null };
+  });
+
+  server.handle(agyRefreshLoginRpc, async ({ accountId }) => {
+    const account = await requireAccountById(accountId);
+    return antigravity.refreshLogin(account);
+  });
+
+  server.handle(clearSessionHistoryRpc, async () => {
+    const clearedCount = await provider.clearHistory();
+    return { clearedCount };
+  });
+
+  server.handle(gatewayStatusRpc, () => gateway.getStatus());
+
+  server.handle(gatewayStartRpc, async () => {
+    const status = await gateway.start();
+    await harnesses.resyncEnabledIfAuto().catch(() => {});
+    return status;
+  });
+
+  server.handle(gatewayStopRpc, () => gateway.stop());
+
+  server.handle(gatewayRestartRpc, async () => {
+    const status = await gateway.restart();
+    await harnesses.resyncEnabledIfAuto().catch(() => {});
+    return status;
+  });
+
+  server.handle(gatewayRevealKeyRpc, () => gateway.revealApiKey());
+
+  server.handle(gatewaySelectAccountRpc, async ({ accountId }) => {
+    const bound = await gateway.syncAccountCredentialsById(accountId);
+    return {
+      boundAccountId: bound?.accountId ?? null,
+      boundAccountEmail: bound?.email ?? null,
+    };
+  });
+
+  server.handle(listHarnessesRpc, () => harnesses.list());
+
+  server.handle(syncHarnessesRpc, async ({ ids }, { paseo }) => {
+    const results = await harnesses.sync(ids);
+    void paseo.providers.refresh({ providers: ids }).catch(() => {});
+    return { results };
+  });
+
+  server.handle(unsyncHarnessRpc, async ({ id }, { paseo }) => {
+    const result = await harnesses.unsync(id);
+    void paseo.providers.refresh({ providers: [id] }).catch(() => {});
+    return result;
+  });
+
+  server.handle(setDefaultHarnessRpc, async ({ id }, { paseo }) => {
+    const result = await harnesses.setDefault(id);
+    void paseo.providers.refresh({ providers: [id] }).catch(() => {});
+    return result;
+  });
+
+  server.handle(testHarnessEndpointRpc, ({ id }) => harnesses.testEndpoint(id));
+
+  return async () => {
+    removeOpenHook();
+    removeTurnBeforeHook();
+    removeTurnAfterHook();
+    removeCloseHook();
+    removeArchiveHook();
+    stopAccountWatch();
+    activeAgyAccountByAgentId.clear();
+    await Promise.allSettled([
+      antigravity.close(),
+      gateway.close(),
+      provider.close(),
+      accounts.close(),
+    ]);
+  };
+}

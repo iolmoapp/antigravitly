@@ -1,0 +1,471 @@
+import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import {
+  SettingsCard,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { Text, TextInput, View } from "react-native";
+import {
+  EFFORT_OPTIONS,
+  clearSessionHistoryRpc,
+  ensureDepsRpc,
+  envStatusRpc,
+  listAccountsRpc,
+  updateSettingsRpc,
+  type EffortOption,
+  type HostPlatform,
+  type QuotaDisplayMode,
+} from "../shared/contracts";
+import { AccountCard } from "./account-card";
+import { GatewayHarnessesSection } from "./gateway-harnesses";
+import {
+  ActionButton,
+  CalloutBanner,
+  StatusBadge,
+  cleanRpcError,
+  fontSizes,
+} from "./ui-helpers";
+import { ConnectionWizard } from "./wizard";
+
+export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
+  const colors = theme.colors;
+  const sizes = fontSizes(theme);
+  const compact = layout.compact;
+  const toast = useToast();
+  const queryClient = useQueryClient();
+
+  const [binaryDraft, setBinaryDraft] = useState("");
+  const [binaryDirty, setBinaryDirty] = useState(false);
+  const [showWizard, setShowWizard] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+
+  const fetchEnv = useRpc(envStatusRpc);
+  const ensureDeps = useRpc(ensureDepsRpc);
+  const saveSettings = useRpc(updateSettingsRpc);
+  const fetchAccounts = useRpc(listAccountsRpc);
+  const clearHistory = useRpc(clearSessionHistoryRpc);
+
+  const envQuery = useQuery({
+    queryKey: ["antigravitly", "env"],
+    queryFn: () => fetchEnv({}),
+    retry: false,
+  });
+
+  const accountsQuery = useQuery({
+    queryKey: ["antigravitly", "accounts"],
+    queryFn: () => fetchAccounts({}),
+    refetchInterval: (query) =>
+      query.state.data?.accounts.some((a) => a.activity?.status === "running") ? 1500 : false,
+  });
+
+  const health = envQuery.data?.health;
+  const agyHealth = envQuery.data?.agyHealth;
+  const settings = envQuery.data?.settings;
+  const hostPlatform: HostPlatform = health?.platform ?? "darwin";
+  const quotaDisplayMode: QuotaDisplayMode = settings?.quotaDisplayMode ?? "consumed";
+
+  useEffect(() => {
+    if (settings && !binaryDirty) {
+      setBinaryDraft(settings.gemBinaryPath);
+    }
+  }, [settings, binaryDirty]);
+
+  const ensureDepsMutation = useMutation({
+    mutationFn: () => ensureDeps({}),
+    onSuccess: (res) => {
+      queryClient.setQueryData(["antigravitly", "env"], res);
+      if (res.agyHealth.available && res.health.available) {
+        toast.show("gem and agy are installed and ready.", { variant: "success" });
+      } else if (res.agyHealth.error) {
+        toast.show(res.agyHealth.error, { variant: "warning" });
+      }
+    },
+    onError: (err) => toast.error(cleanRpcError(err)),
+  });
+
+  const updateSettingsMutation = useMutation({
+    mutationFn: (patch: {
+      gemBinaryPath?: string;
+      defaultEffort?: EffortOption;
+      showThinking?: boolean;
+      quotaDisplayMode?: QuotaDisplayMode;
+    }) => saveSettings(patch),
+    onSuccess: (res) => {
+      setBinaryDirty(false);
+      setBinaryDraft(res.settings.gemBinaryPath);
+      queryClient.setQueryData(["antigravitly", "env"], res);
+      toast.show("Settings saved.", { variant: "success" });
+    },
+    onError: (err) => toast.error(cleanRpcError(err)),
+  });
+
+  const clearHistoryMutation = useMutation({
+    mutationFn: () => clearHistory({}),
+    onSuccess: (res) => {
+      setConfirmClearHistory(false);
+      toast.show(
+        `Cleared ${res.clearedCount} saved ${res.clearedCount === 1 ? "session" : "sessions"}.`,
+        { variant: "info" },
+      );
+    },
+    onError: (err) => toast.error(cleanRpcError(err)),
+  });
+
+  const accounts = accountsQuery.data?.accounts ?? [];
+  const connectedCount = accounts.filter((a) => a.connected).length;
+
+  function refreshAllAccounts() {
+    void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+  }
+
+  return (
+    <View style={{ gap: compact ? 18 : 24 }}>
+      {/* Step 1: Embedded gem Runtime & agy CLI Auto-Install Health */}
+      <SettingsSection
+        title="Runtime & CLI Health (gem + agy)"
+        trailing={
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {agyHealth ? (
+              <StatusBadge
+                label={
+                  agyHealth.available
+                    ? `agy ${agyHealth.version ?? "ready"}`
+                    : agyHealth.installing
+                      ? "agy installing..."
+                      : "agy missing"
+                }
+                tone={agyHealth.available ? "success" : agyHealth.installing ? "accent" : "warning"}
+                theme={theme}
+              />
+            ) : null}
+            {health ? (
+              <StatusBadge
+                label={health.version ?? "gem ready"}
+                tone={health.available ? "success" : "danger"}
+                theme={theme}
+              />
+            ) : null}
+          </View>
+        }
+      >
+        <SettingsCard>
+          <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
+            {envQuery.isPending ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                Checking embedded gem runtime and agy CLI on the Paseo daemon host...
+              </Text>
+            ) : null}
+
+            {health?.available ? (
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: colors.foreground, fontSize: sizes.base, fontWeight: "600" }}>
+                  Embedded Gem Runtime Ready ({health.version ?? "native"})
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                  CLI launcher: {health.resolvedPath} ({health.source}) · Host OS:{" "}
+                  {health.platform} · Auto-installed with zero external dependencies
+                </Text>
+                {agyHealth?.available ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    Antigravity CLI (agy {agyHealth.version ?? ""}): {agyHealth.resolvedPath}
+                    {agyHealth.systemSignedInEmail
+                      ? ` · System login: ${agyHealth.systemSignedInEmail}`
+                      : " · No system sign-in"}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {agyHealth && !agyHealth.available ? (
+              <CalloutBanner
+                title={
+                  agyHealth.installing
+                    ? "Installing Antigravity CLI (agy)..."
+                    : "Antigravity CLI (agy) Not Found"
+                }
+                message={
+                  agyHealth.error ??
+                  "Antigravitly automatically installs agy when missing. Click Install / Verify CLIs to install now."
+                }
+                tone="warning"
+                theme={theme}
+              />
+            ) : null}
+
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <ActionButton
+                label={
+                  ensureDepsMutation.isPending
+                    ? "Installing / Verifying..."
+                    : !agyHealth?.available
+                      ? "Auto-Install Missing CLIs"
+                      : "Verify gem & agy"
+                }
+                icon="Download"
+                variant={!agyHealth?.available ? "primary" : "secondary"}
+                disabled={ensureDepsMutation.isPending}
+                onPress={() => ensureDepsMutation.mutate()}
+                theme={theme}
+              />
+              <ActionButton
+                label="Re-check"
+                icon="RefreshCw"
+                disabled={envQuery.isFetching}
+                onPress={() => {
+                  void envQuery.refetch();
+                }}
+                theme={theme}
+              />
+            </View>
+
+            {/* Optional custom gem binary override */}
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "600" }}>
+                Custom gem CLI Path (optional)
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                Leave blank to use Antigravitly&apos;s built-in fast TypeScript gem runtime and
+                auto-installed ~/.local/bin/gem launcher.
+              </Text>
+              <View
+                style={{
+                  flexDirection: compact ? "column" : "row",
+                  gap: 8,
+                  alignItems: compact ? "stretch" : "center",
+                }}
+              >
+                <TextInput
+                  accessibilityLabel="Custom gem binary path"
+                  value={binaryDraft}
+                  onChangeText={(text) => {
+                    setBinaryDraft(text);
+                    setBinaryDirty(true);
+                  }}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder={
+                    hostPlatform === "win32"
+                      ? "C:\\Users\\you\\.local\\bin\\gem.cmd"
+                      : "/Users/you/.local/bin/gem"
+                  }
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    flex: 1,
+                    color: colors.foreground,
+                    backgroundColor: colors.surface0,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    fontSize: sizes.code,
+                  }}
+                />
+                <ActionButton
+                  label={updateSettingsMutation.isPending ? "Saving..." : "Save Path"}
+                  icon="Check"
+                  variant="primary"
+                  disabled={!binaryDirty || updateSettingsMutation.isPending}
+                  onPress={() =>
+                    updateSettingsMutation.mutate({ gemBinaryPath: binaryDraft.trim() })
+                  }
+                  theme={theme}
+                />
+              </View>
+            </View>
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* Step 2 & 3: Connected Google Accounts (Antigravity + Gemini Web) */}
+      <SettingsSection
+        title={`Connected Google Accounts (${connectedCount}/${accounts.length})`}
+        trailing={
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <ActionButton
+              label={quotaDisplayMode === "consumed" ? "Showing: Consumed" : "Showing: Remaining"}
+              icon="Gauge"
+              disabled={updateSettingsMutation.isPending}
+              onPress={() =>
+                updateSettingsMutation.mutate({
+                  quotaDisplayMode: quotaDisplayMode === "consumed" ? "remaining" : "consumed",
+                })
+              }
+              theme={theme}
+            />
+            <ActionButton
+              label={showWizard ? "Hide Wizard" : "Add Account"}
+              icon={showWizard ? "ChevronUp" : "Plus"}
+              variant="primary"
+              disabled={!health?.available}
+              onPress={() => setShowWizard((prev) => !prev)}
+              theme={theme}
+            />
+          </View>
+        }
+      >
+        <View style={{ gap: 12 }}>
+          {showWizard ? (
+            <ConnectionWizard
+              theme={theme}
+              compact={compact}
+              platform={hostPlatform}
+              agyAvailable={Boolean(agyHealth?.available)}
+              onConnected={() => {
+                setShowWizard(false);
+                refreshAllAccounts();
+              }}
+              onClose={() => setShowWizard(false)}
+            />
+          ) : null}
+
+          {accountsQuery.isPending ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+              Loading connected accounts...
+            </Text>
+          ) : null}
+
+          {accountsQuery.isError ? (
+            <CalloutBanner
+              title="Could Not Load Accounts"
+              message={cleanRpcError(accountsQuery.error)}
+              tone="danger"
+              theme={theme}
+            />
+          ) : null}
+
+          {accountsQuery.isSuccess && accounts.length === 0 && !showWizard ? (
+            <CalloutBanner
+              title="No Gemini Web Accounts Connected Yet"
+              message="Click Add Account above to scan your Chromium browser profiles or import a signed-in Google session via Copy as cURL."
+              tone="neutral"
+              theme={theme}
+            >
+              <View style={{ flexDirection: "row", marginTop: 4 }}>
+                <ActionButton
+                  label="Start Account Wizard"
+                  icon="Sparkles"
+                  variant="primary"
+                  disabled={!health?.available}
+                  onPress={() => setShowWizard(true)}
+                  theme={theme}
+                />
+              </View>
+            </CalloutBanner>
+          ) : null}
+
+          {accounts.map((account) => (
+            <AccountCard
+              key={account.id}
+              account={account}
+              theme={theme}
+              compact={compact}
+              quotaDisplayMode={quotaDisplayMode}
+              agyAvailable={Boolean(agyHealth?.available)}
+              onChanged={refreshAllAccounts}
+            />
+          ))}
+        </View>
+      </SettingsSection>
+
+      {/* Step 4: Local Gem Gateway & Agentic Coding Harnesses */}
+      <GatewayHarnessesSection
+        theme={theme}
+        compact={compact}
+        gemAvailable={Boolean(health?.available)}
+        hasConnectedAccount={connectedCount > 0}
+        settings={settings}
+      />
+
+      {/* Provider Defaults & Data Hygiene */}
+      <SettingsSection title="Provider Defaults & Privacy">
+        <SettingsCard>
+          <SettingsSelect
+            label="Quota Bar Display"
+            hint="Choose whether Antigravity and Gemini quota bars show consumed (% used) or remaining (% left)."
+            value={quotaDisplayMode}
+            options={[
+              { value: "consumed", label: "Consumed (% used)" },
+              { value: "remaining", label: "Remaining (% left)" },
+            ]}
+            disabled={updateSettingsMutation.isPending}
+            onValueChange={(value) =>
+              updateSettingsMutation.mutate({ quotaDisplayMode: value as QuotaDisplayMode })
+            }
+          />
+
+          <SettingsSelect
+            label="Default Thinking Effort"
+            hint="Default Google reasoning level (Low / Medium / High / Extra) for new Gemini sessions."
+            value={settings?.defaultEffort ?? "high"}
+            options={EFFORT_OPTIONS.map((opt) => ({
+              value: opt,
+              label:
+                opt === "xhigh"
+                  ? "Extra"
+                  : opt[0].toUpperCase() + opt.slice(1),
+            }))}
+            disabled={updateSettingsMutation.isPending}
+            onValueChange={(value) =>
+              updateSettingsMutation.mutate({ defaultEffort: value as EffortOption })
+            }
+          />
+
+          <SettingsSwitch
+            label="Show Reasoning Blocks"
+            hint="Stream Gemini thinking summaries into Paseo chat timelines when exposed by gem."
+            value={settings?.showThinking ?? true}
+            disabled={updateSettingsMutation.isPending}
+            onValueChange={(value) => updateSettingsMutation.mutate({ showThinking: value })}
+          />
+
+          <SettingsRow
+            label="Saved Session History"
+            hint="Antigravitly stores local session history under $PASEO_HOME/plugin-data/antigravitly/sessions with private file permissions."
+          >
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {confirmClearHistory ? (
+                <>
+                  <ActionButton
+                    label={clearHistoryMutation.isPending ? "Clearing..." : "Confirm Clear"}
+                    icon="Trash2"
+                    variant="danger"
+                    disabled={clearHistoryMutation.isPending}
+                    onPress={() => clearHistoryMutation.mutate()}
+                    theme={theme}
+                  />
+                  <ActionButton
+                    label="Cancel"
+                    onPress={() => setConfirmClearHistory(false)}
+                    theme={theme}
+                  />
+                </>
+              ) : (
+                <ActionButton
+                  label="Clear Session History"
+                  icon="Trash2"
+                  onPress={() => setConfirmClearHistory(true)}
+                  theme={theme}
+                />
+              )}
+            </View>
+          </SettingsRow>
+
+          <View style={{ paddingHorizontal: compact ? 12 : 16, paddingBottom: 14 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 19 }}>
+              Security & isolation: Session cookies and tokens are stored strictly on the Paseo
+              daemon host with owner-only permissions (0600 on macOS/Linux) and are never logged or
+              sent to Paseo clients. Antigravitly runs strictly as its own provider and never
+              modifies or intercepts other Paseo providers.
+            </Text>
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+    </View>
+  );
+}

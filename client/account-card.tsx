@@ -1,0 +1,916 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { openExternalUrl, useRpc } from "@getpaseo/plugin/client";
+import { copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
+import {
+  agyCancelLoginRpc,
+  agyCompleteLoginRpc,
+  agyDisconnectRpc,
+  agySetActiveAccountRpc,
+  agyStartLoginRpc,
+  agyUsageRpc,
+  disconnectAccountRpc,
+  getAccountUsageRpc,
+  importCurlAccountRpc,
+  reconnectAccountRpc,
+  refreshAccountRpc,
+  removeAccountRpc,
+  setDefaultAccountRpc,
+  updateAccountRpc,
+  type AccountSummary,
+  type QuotaDisplayMode,
+} from "../shared/contracts";
+import {
+  ActionButton,
+  CalloutBanner,
+  StatusBadge,
+  cleanRpcError,
+  fontSizes,
+  formatRelativeTime,
+  type BadgeTone,
+} from "./ui-helpers";
+
+interface AccountCardProps {
+  account: AccountSummary;
+  theme: PluginTheme;
+  compact: boolean;
+  quotaDisplayMode: QuotaDisplayMode;
+  agyAvailable: boolean;
+  onChanged: () => void;
+}
+
+function healthPresentation(account: AccountSummary): { label: string; tone: BadgeTone } {
+  if (account.activity?.status === "running") {
+    return { label: "Working...", tone: "accent" };
+  }
+  switch (account.health) {
+    case "connected":
+      return { label: "Connected", tone: "success" };
+    case "expired":
+      return { label: "Session Expired", tone: "warning" };
+    case "error":
+      return { label: "Attention Needed", tone: "danger" };
+    case "disconnected":
+    default:
+      return { label: "Disconnected", tone: "neutral" };
+  }
+}
+
+export function QuotaBar({
+  label,
+  fractionUsed,
+  resetsAt,
+  displayMode,
+  theme,
+}: {
+  label: string;
+  fractionUsed: number | null;
+  resetsAt: string | null;
+  displayMode: QuotaDisplayMode;
+  theme: PluginTheme;
+}) {
+  const colors = theme.colors;
+  const sizes = fontSizes(theme);
+  const usedPct =
+    fractionUsed !== null ? Math.max(0, Math.min(100, fractionUsed * 100)) : null;
+  const remainingPct = usedPct !== null ? Math.max(0, Math.min(100, 100 - usedPct)) : null;
+
+  const displayPct = displayMode === "remaining" ? remainingPct : usedPct;
+  const metricText =
+    displayPct === null
+      ? "Quota unavailable"
+      : displayMode === "remaining"
+        ? `${displayPct.toFixed(1)}% left`
+        : `${displayPct.toFixed(1)}% used`;
+
+  const barColor =
+    usedPct === null
+      ? colors.foregroundMuted
+      : usedPct >= 90
+        ? colors.statusDanger
+        : usedPct >= 70
+          ? colors.statusWarning
+          : colors.statusSuccess;
+
+  return (
+    <View style={{ gap: 4 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 6,
+        }}
+      >
+        <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "600" }}>
+          {label}
+        </Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+          {metricText}
+          {resetsAt ? ` · Resets ${formatRelativeTime(resetsAt)}` : ""}
+        </Text>
+      </View>
+      <View
+        style={{
+          height: 6,
+          borderRadius: 999,
+          backgroundColor: colors.surface2,
+          overflow: "hidden",
+        }}
+      >
+        <View
+          style={{
+            height: 6,
+            borderRadius: 999,
+            backgroundColor: barColor,
+            width: `${displayPct ?? 0}%`,
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
+export function AccountCard({
+  account,
+  theme,
+  compact,
+  quotaDisplayMode,
+  agyAvailable,
+  onChanged,
+}: AccountCardProps) {
+  const colors = theme.colors;
+  const sizes = fontSizes(theme);
+  const toast = useToast();
+  const queryClient = useQueryClient();
+
+  const [editingLabel, setEditingLabel] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(account.label);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [showCurlReconnect, setShowCurlReconnect] = useState(false);
+  const [curlReconnectText, setCurlReconnectText] = useState("");
+  const [agyAuthUrl, setAgyAuthUrl] = useState<string | null>(
+    account.antigravity?.pendingLoginUrl ?? null,
+  );
+  const [agyCodeDraft, setAgyCodeDraft] = useState("");
+  const [cardError, setCardError] = useState("");
+
+  const getUsage = useRpc(getAccountUsageRpc);
+  const refreshAccount = useRpc(refreshAccountRpc);
+  const reconnectAccount = useRpc(reconnectAccountRpc);
+  const importCurl = useRpc(importCurlAccountRpc);
+  const setDefault = useRpc(setDefaultAccountRpc);
+  const updateAccount = useRpc(updateAccountRpc);
+  const disconnectAccount = useRpc(disconnectAccountRpc);
+  const removeAccount = useRpc(removeAccountRpc);
+
+  const getAgyUsage = useRpc(agyUsageRpc);
+  const startAgyLogin = useRpc(agyStartLoginRpc);
+  const completeAgyLogin = useRpc(agyCompleteLoginRpc);
+  const cancelAgyLogin = useRpc(agyCancelLoginRpc);
+  const disconnectAgy = useRpc(agyDisconnectRpc);
+  const setActiveAgy = useRpc(agySetActiveAccountRpc);
+
+  const agyLink = account.antigravity;
+  const agyConnected = Boolean(agyLink?.connected);
+
+  const usageQuery = useQuery({
+    queryKey: ["antigravitly", "usage", account.id],
+    queryFn: () => getUsage({ id: account.id }),
+    enabled: account.connected && account.activity?.status !== "running",
+    staleTime: 60_000,
+    refetchInterval: 300_000,
+    retry: false,
+  });
+
+  const agyUsageQuery = useQuery({
+    queryKey: ["antigravitly", "agy-usage", account.id],
+    queryFn: () => getAgyUsage({ accountId: account.id }),
+    enabled: agyAvailable && agyConnected,
+    staleTime: 60_000,
+    refetchInterval: 300_000,
+    retry: false,
+  });
+
+  const refreshMutation = useMutation({
+    mutationFn: async () => {
+      await refreshAccount({ id: account.id });
+      const [freshWeb, freshAgy] = await Promise.all([
+        getUsage({ id: account.id, force: true }).catch(() => null),
+        agyAvailable && agyConnected
+          ? getAgyUsage({ accountId: account.id, force: true }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      return { freshWeb, freshAgy };
+    },
+    onSuccess: ({ freshWeb, freshAgy }) => {
+      setCardError("");
+      if (freshWeb) {
+        queryClient.setQueryData(["antigravitly", "usage", account.id], freshWeb);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
+      }
+      if (freshAgy) {
+        queryClient.setQueryData(["antigravitly", "agy-usage", account.id], freshAgy);
+      } else if (agyConnected) {
+        void queryClient.invalidateQueries({ queryKey: ["antigravitly", "agy-usage", account.id] });
+      }
+      toast.show(`Refreshed ${account.label}.`, { variant: "success" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const reconnectMutation = useMutation({
+    mutationFn: () => reconnectAccount({ id: account.id }),
+    onSuccess: () => {
+      setCardError("");
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
+      toast.show(`Reconnected ${account.label}.`, { variant: "success" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const curlReconnectMutation = useMutation({
+    mutationFn: () =>
+      importCurl({
+        rawInput: curlReconnectText.trim(),
+        slot: account.source.slot,
+        email: account.email,
+        label: account.label,
+        replaceAccountId: account.id,
+      }),
+    onSuccess: () => {
+      setCardError("");
+      setCurlReconnectText("");
+      setShowCurlReconnect(false);
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
+      toast.show(`Reconnected ${account.label} via cURL.`, { variant: "success" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const setDefaultMutation = useMutation({
+    mutationFn: () => setDefault({ id: account.id }),
+    onSuccess: () => {
+      toast.show(`${account.label} is now the default Gemini account.`, {
+        variant: "success",
+      });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: (patch: { label?: string; defaultModelId?: string }) =>
+      updateAccount({ id: account.id, ...patch }),
+    onSuccess: () => {
+      setCardError("");
+      setEditingLabel(false);
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const disconnectMutation = useMutation({
+    mutationFn: () => disconnectAccount({ id: account.id }),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ["antigravitly", "usage", account.id] });
+      toast.show(`Cleared Gemini Web sign-in for ${account.label}.`, { variant: "info" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: () => removeAccount({ id: account.id }),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ["antigravitly", "usage", account.id] });
+      queryClient.removeQueries({ queryKey: ["antigravitly", "agy-usage", account.id] });
+      toast.show(`Removed ${account.label}.`, { variant: "info" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const agyStartMut = useMutation({
+    mutationFn: () => startAgyLogin({ accountId: account.id }),
+    onSuccess: (res) => {
+      setCardError("");
+      if (res.alreadySignedInEmail) {
+        setAgyAuthUrl(null);
+        toast.show(`Antigravity is already linked to ${res.alreadySignedInEmail}.`, {
+          variant: "success",
+        });
+        onChanged();
+      } else {
+        setAgyAuthUrl(res.authUrl);
+        setAgyCodeDraft("");
+      }
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const agyCompleteMut = useMutation({
+    mutationFn: () =>
+      completeAgyLogin({ accountId: account.id, codeOrUrl: agyCodeDraft.trim() }),
+    onSuccess: (res) => {
+      setCardError("");
+      setAgyAuthUrl(null);
+      setAgyCodeDraft("");
+      if (res.usage) {
+        queryClient.setQueryData(["antigravitly", "agy-usage", account.id], res.usage);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["antigravitly", "agy-usage", account.id] });
+      }
+      toast.show(`Connected Antigravity for ${res.signedInEmail}.`, { variant: "success" });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const agyCancelMut = useMutation({
+    mutationFn: () => cancelAgyLogin({ accountId: account.id }),
+    onSuccess: () => {
+      setAgyAuthUrl(null);
+      setAgyCodeDraft("");
+    },
+  });
+
+  const agyDisconnectMut = useMutation({
+    mutationFn: () => disconnectAgy({ accountId: account.id }),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ["antigravitly", "agy-usage", account.id] });
+      toast.show(`Signed out isolated Antigravity account for ${account.label}.`, {
+        variant: "info",
+      });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const agySetActiveMut = useMutation({
+    mutationFn: () => setActiveAgy({ accountId: account.id }),
+    onSuccess: () => {
+      toast.show(`${account.label} is now active for new Antigravity sessions.`, {
+        variant: "success",
+      });
+      onChanged();
+    },
+    onError: (err) => setCardError(cleanRpcError(err)),
+  });
+
+  const isBusy =
+    account.activity?.status === "running" ||
+    refreshMutation.isPending ||
+    reconnectMutation.isPending ||
+    curlReconnectMutation.isPending ||
+    disconnectMutation.isPending ||
+    removeMutation.isPending;
+
+  const badge = healthPresentation(account);
+  const sourceSummary =
+    account.source.kind === "browser"
+      ? `${account.source.browserName} · ${
+          account.source.profileName !== account.source.profileDir
+            ? `${account.source.profileName} (${account.source.profileDir})`
+            : account.source.profileDir
+        } · Slot u/${account.source.slot}`
+      : `Imported via Copy as cURL · Slot u/${account.source.slot}`;
+
+  return (
+    <View
+      style={{
+        padding: compact ? 14 : 16,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: account.isDefault ? colors.accent : colors.border,
+        backgroundColor: colors.surface1,
+        gap: 12,
+      }}
+    >
+      {/* Header: Name, Email, Health & Active Badges */}
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          justifyContent: "space-between",
+          alignItems: compact ? "flex-start" : "center",
+          gap: 8,
+        }}
+      >
+        <View style={{ gap: 2, flexShrink: 1 }}>
+          <Text style={{ color: colors.foreground, fontSize: sizes.lg, fontWeight: "700" }}>
+            {account.label}
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+            {account.email}
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+            {sourceSummary}
+            {account.lastSyncedAt ? ` · Synced ${formatRelativeTime(account.lastSyncedAt)}` : ""}
+          </Text>
+        </View>
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {account.isDefault ? (
+            <StatusBadge label="Default Gemini" tone="accent" theme={theme} />
+          ) : null}
+          {agyLink?.isActiveForAgy ? (
+            <StatusBadge label="Active Antigravity" tone="accent" theme={theme} />
+          ) : null}
+          <StatusBadge label={badge.label} tone={badge.tone} theme={theme} />
+        </View>
+      </View>
+
+      {/* Inline Rename Editor */}
+      {editingLabel ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <TextInput
+            accessibilityLabel="Account display name"
+            value={labelDraft}
+            onChangeText={setLabelDraft}
+            placeholder="Display name"
+            placeholderTextColor={colors.foregroundMuted}
+            style={{
+              flex: 1,
+              minWidth: 160,
+              color: colors.foreground,
+              backgroundColor: colors.surface0,
+              borderColor: colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              fontSize: sizes.sm,
+            }}
+          />
+          <ActionButton
+            label="Save"
+            icon="Check"
+            variant="primary"
+            disabled={!labelDraft.trim() || updateMutation.isPending}
+            onPress={() => updateMutation.mutate({ label: labelDraft.trim() })}
+            theme={theme}
+          />
+          <ActionButton
+            label="Cancel"
+            onPress={() => {
+              setLabelDraft(account.label);
+              setEditingLabel(false);
+            }}
+            theme={theme}
+          />
+        </View>
+      ) : null}
+
+      {/* Account Error / Activity Diagnostic */}
+      {cardError ? <CalloutBanner message={cardError} tone="danger" theme={theme} /> : null}
+      {!cardError && account.lastError ? (
+        <CalloutBanner
+          message={account.lastError.message}
+          tone={account.health === "expired" ? "warning" : "danger"}
+          theme={theme}
+        />
+      ) : null}
+
+      {/* Dual Quota Panels: Antigravity (`agy`) + Gemini Web */}
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          gap: 10,
+        }}
+      >
+        {/* Gemini Web Quota Box */}
+        {account.connected ? (
+          <View
+            style={{
+              flex: 1,
+              padding: 12,
+              borderRadius: 10,
+              backgroundColor: colors.surface0,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 10,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                Gemini Quota
+                {usageQuery.data?.planLabel ? ` · ${usageQuery.data.planLabel}` : ""}
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                {usageQuery.isFetching
+                  ? "Checking..."
+                  : usageQuery.data
+                    ? `Checked ${formatRelativeTime(usageQuery.data.checkedAt)}`
+                    : ""}
+              </Text>
+            </View>
+
+            {usageQuery.data?.windows.map((win) => (
+              <QuotaBar
+                key={win.kind}
+                label={win.label}
+                fractionUsed={win.fractionUsed}
+                resetsAt={win.resetsAt}
+                displayMode={quotaDisplayMode}
+                theme={theme}
+              />
+            ))}
+
+            {usageQuery.isError ? (
+              <Text style={{ color: colors.statusWarning, fontSize: sizes.sm, lineHeight: 19 }}>
+                {cleanRpcError(usageQuery.error)}
+              </Text>
+            ) : null}
+
+            {usageQuery.isPending && !usageQuery.data ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                Loading Gemini Web usage windows...
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Antigravity (`agy`) Quota Box */}
+        {agyAvailable ? (
+          <View
+            style={{
+              flex: 1,
+              padding: 12,
+              borderRadius: 10,
+              backgroundColor: colors.surface0,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 10,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                Antigravity Quota
+                {agyLink?.mode === "system"
+                  ? " · System Login"
+                  : agyLink?.mode === "isolated"
+                    ? " · Multi-Account"
+                    : ""}
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                {agyConnected
+                  ? agyUsageQuery.isFetching
+                    ? "Checking..."
+                    : agyUsageQuery.data
+                      ? `Checked ${formatRelativeTime(agyUsageQuery.data.checkedAt)}`
+                      : ""
+                  : "Not connected"}
+              </Text>
+            </View>
+
+            {agyConnected ? (
+              <>
+                {agyUsageQuery.data?.windows.map((win) => (
+                  <QuotaBar
+                    key={win.id}
+                    label={win.label}
+                    fractionUsed={win.fractionUsed}
+                    resetsAt={win.resetsAt}
+                    displayMode={quotaDisplayMode}
+                    theme={theme}
+                  />
+                ))}
+
+                {agyUsageQuery.isError ? (
+                  <Text style={{ color: colors.statusWarning, fontSize: sizes.sm, lineHeight: 19 }}>
+                    {cleanRpcError(agyUsageQuery.error)}
+                  </Text>
+                ) : null}
+
+                {agyUsageQuery.isPending && !agyUsageQuery.data ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    Loading Antigravity quota...
+                  </Text>
+                ) : null}
+
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                  {!agyLink?.isActiveForAgy ? (
+                    <ActionButton
+                      label={agySetActiveMut.isPending ? "Switching..." : "Use for Antigravity"}
+                      icon="ArrowLeftRight"
+                      disabled={agySetActiveMut.isPending}
+                      onPress={() => agySetActiveMut.mutate()}
+                      theme={theme}
+                    />
+                  ) : null}
+                  {agyLink?.mode === "isolated" ? (
+                    <ActionButton
+                      label="Sign Out Antigravity"
+                      icon="LogOut"
+                      disabled={agyDisconnectMut.isPending}
+                      onPress={() => agyDisconnectMut.mutate()}
+                      theme={theme}
+                    />
+                  ) : null}
+                </View>
+              </>
+            ) : agyAuthUrl ? (
+              <View style={{ gap: 8 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 18 }}>
+                  1. Open Google Sign-In and choose {account.email}.{"\n"}
+                  2. After redirecting to antigravity.google/oauth-callback, copy the authorization
+                  code or full URL and paste it below.
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <ActionButton
+                    label="Open Google Sign-In"
+                    icon="ExternalLink"
+                    variant="primary"
+                    onPress={() => {
+                      void openExternalUrl(agyAuthUrl);
+                    }}
+                    theme={theme}
+                  />
+                  <ActionButton
+                    label="Copy URL"
+                    icon="Copy"
+                    onPress={() => {
+                      void copyText(agyAuthUrl)
+                        .then(() => toast.show("Copied sign-in URL.", { variant: "success" }))
+                        .catch(() => toast.error("Clipboard unavailable."));
+                    }}
+                    theme={theme}
+                  />
+                </View>
+                <TextInput
+                  accessibilityLabel="Antigravity authorization code or callback URL"
+                  value={agyCodeDraft}
+                  onChangeText={setAgyCodeDraft}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="Paste authorization code or full callback URL"
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    color: colors.foreground,
+                    backgroundColor: colors.surface1,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    fontSize: sizes.code,
+                  }}
+                />
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <ActionButton
+                    label={agyCompleteMut.isPending ? "Signing In..." : "Complete Sign-In"}
+                    icon="Check"
+                    variant="primary"
+                    disabled={!agyCodeDraft.trim() || agyCompleteMut.isPending}
+                    onPress={() => agyCompleteMut.mutate()}
+                    theme={theme}
+                  />
+                  <ActionButton
+                    label="Cancel"
+                    onPress={() => agyCancelMut.mutate()}
+                    theme={theme}
+                  />
+                </View>
+              </View>
+            ) : (
+              <View style={{ gap: 8 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 18 }}>
+                  Authorize Antigravity CLI (agy) for {account.email} to track its Gemini & Claude
+                  quotas alongside Gemini Web and switch Antigravity sessions to this account.
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <ActionButton
+                    label={agyStartMut.isPending ? "Preparing Sign-In..." : "Connect Antigravity"}
+                    icon="KeyRound"
+                    variant="primary"
+                    disabled={agyStartMut.isPending}
+                    onPress={() => agyStartMut.mutate()}
+                    theme={theme}
+                  />
+                </View>
+              </View>
+            )}
+          </View>
+        ) : null}
+      </View>
+
+      {/* Hydrated Available Models */}
+      {account.availableModels.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, fontWeight: "600" }}>
+            Gemini Web Models (click to set account default)
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {account.availableModels.map((model) => {
+              const isSelected = model.id === account.defaultModelId;
+              return (
+                <Pressable
+                  key={model.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
+                  disabled={updateMutation.isPending}
+                  onPress={() => {
+                    if (!isSelected) updateMutation.mutate({ defaultModelId: model.id });
+                  }}
+                  style={{
+                    paddingVertical: 5,
+                    paddingHorizontal: 10,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: isSelected ? colors.accent : colors.border,
+                    backgroundColor: isSelected ? colors.accent : colors.surface0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: isSelected ? colors.accentForeground : colors.foreground,
+                      fontSize: sizes.sm,
+                      fontWeight: isSelected ? "600" : "400",
+                    }}
+                  >
+                    {model.title}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Quick Actions Row */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {account.connected ? (
+          <ActionButton
+            label={refreshMutation.isPending ? "Refreshing..." : "Refresh"}
+            icon="RefreshCw"
+            disabled={isBusy}
+            onPress={() => refreshMutation.mutate()}
+            theme={theme}
+          />
+        ) : null}
+
+        <ActionButton
+          label={reconnectMutation.isPending ? "Reconnecting..." : "Reconnect"}
+          icon="RotateCcw"
+          variant={!account.connected ? "primary" : "secondary"}
+          disabled={isBusy}
+          onPress={() => {
+            if (account.source.kind === "curl") {
+              setShowCurlReconnect((prev) => !prev);
+              setCardError("");
+            } else {
+              reconnectMutation.mutate();
+            }
+          }}
+          theme={theme}
+        />
+
+        {account.connected && !account.isDefault ? (
+          <ActionButton
+            label="Switch Account (Set Default)"
+            icon="ArrowLeftRight"
+            disabled={isBusy || setDefaultMutation.isPending}
+            onPress={() => setDefaultMutation.mutate()}
+            theme={theme}
+          />
+        ) : null}
+
+        <ActionButton
+          label="Rename"
+          icon="Pencil"
+          disabled={isBusy}
+          onPress={() => {
+            setLabelDraft(account.label);
+            setEditingLabel((prev) => !prev);
+          }}
+          theme={theme}
+        />
+
+        {account.connected ? (
+          <ActionButton
+            label="Disconnect"
+            icon="Unplug"
+            disabled={isBusy}
+            onPress={() => disconnectMutation.mutate()}
+            theme={theme}
+          />
+        ) : null}
+
+        <ActionButton
+          label="Remove"
+          icon="Trash2"
+          variant="danger"
+          disabled={isBusy}
+          onPress={() => setConfirmRemove(true)}
+          theme={theme}
+        />
+      </View>
+
+      {/* Inline Reconnect via cURL panel */}
+      {showCurlReconnect ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 10,
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+            Reconnect {account.email} (Slot u/{account.source.slot}) via Copy as cURL
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+            Paste a fresh Copy as cURL command or Cookie header from gemini.google.com while signed
+            in as {account.email}.
+          </Text>
+          <TextInput
+            accessibilityLabel="Fresh Copy as cURL command"
+            value={curlReconnectText}
+            onChangeText={setCurlReconnectText}
+            multiline
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="curl 'https://gemini.google.com/...' -H 'cookie: ...'"
+            placeholderTextColor={colors.foregroundMuted}
+            style={{
+              color: colors.foreground,
+              backgroundColor: colors.surface1,
+              borderColor: colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              padding: 10,
+              minHeight: 84,
+              fontSize: sizes.code,
+              textAlignVertical: "top",
+            }}
+          />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <ActionButton
+              label={curlReconnectMutation.isPending ? "Saving..." : "Update Session"}
+              icon="Check"
+              variant="primary"
+              disabled={!curlReconnectText.trim() || curlReconnectMutation.isPending}
+              onPress={() => curlReconnectMutation.mutate()}
+              theme={theme}
+            />
+            <ActionButton
+              label="Cancel"
+              onPress={() => {
+                setShowCurlReconnect(false);
+                setCurlReconnectText("");
+              }}
+              theme={theme}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {/* Remove Confirmation */}
+      {confirmRemove ? (
+        <CalloutBanner
+          title={`Remove ${account.label}?`}
+          message="This deletes the saved Gemini Web cookies and any isolated Antigravity token stored for this account in Paseo."
+          tone="danger"
+          theme={theme}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+            <ActionButton
+              label={removeMutation.isPending ? "Removing..." : "Confirm Remove"}
+              icon="Trash2"
+              variant="danger"
+              disabled={removeMutation.isPending}
+              onPress={() => removeMutation.mutate()}
+              theme={theme}
+            />
+            <ActionButton label="Cancel" onPress={() => setConfirmRemove(false)} theme={theme} />
+          </View>
+        </CalloutBanner>
+      ) : null}
+    </View>
+  );
+}

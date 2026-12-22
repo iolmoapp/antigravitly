@@ -1,0 +1,1496 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, readdir, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import {
+  accountHealthSchema,
+  accountIdSchema,
+  accountSourceSchema,
+  diagnosticErrorSchema,
+  hydratedModelSchema,
+  type AccountActivity,
+  type AccountSource,
+  type AccountSummary,
+  type BrowserId,
+  type CurlInspectResult,
+  type DiscoveredSlotAccount,
+  type EffortOption,
+  type HydratedModel,
+  type ProfileScanState,
+  type WebUsageSummary,
+} from "../shared/contracts";
+import {
+  canonicalizeGoogleEmail,
+  defaultAccountLabel,
+  googleEmailsMatch,
+} from "../shared/email";
+import { resolveGemBrowserArg } from "./browsers";
+import { AntigravitlyError, toPublicDiagnostic } from "./errors";
+import {
+  checkCookieHealth,
+  extractChromiumGoogleCookies,
+} from "./gem/cookies";
+import {
+  syncGeminiSessionState,
+  type GemSessionState,
+} from "./gem/protocol";
+import { streamGemTurn } from "./gem/transport";
+import {
+  createGeminiUsageReader,
+  deleteGeminiWebConversation,
+  extractAuthuserFromRawInput,
+  listGeminiWebConversations,
+  parseWizSessionTokens,
+  probeSignedInSlots,
+  readGeminiAccountPage,
+  rotateGoogleCookies,
+  type GeminiWebConversationEntry,
+} from "./gemini-web";
+import {
+  ensurePrivateDir,
+  type SettingsStore,
+  writePrivateFileAtomic,
+} from "./settings";
+
+const opaqueIdSchema = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_-]{0,255}$/);
+
+export const conversationCursorSchema = z.object({
+  conversationId: opaqueIdSchema,
+  requestId: opaqueIdSchema.optional(),
+  responseId: opaqueIdSchema.optional(),
+});
+export type ConversationCursor = z.output<typeof conversationCursorSchema>;
+
+const savedAccountSchema = z.object({
+  id: accountIdSchema,
+  label: z.string().min(1).max(60),
+  email: z.email(),
+  source: accountSourceSchema,
+  health: accountHealthSchema,
+  defaultModelId: z.string().min(1),
+  availableModels: z.array(hydratedModelSchema),
+  lastSyncedAt: z.string().nullable(),
+  lastError: diagnosticErrorSchema.nullable(),
+  sessionDir: z.string().regex(/^session-[a-zA-Z0-9_-]+$/).optional(),
+});
+type SavedAccount = z.output<typeof savedAccountSchema>;
+
+const rawSessionStateSchema = z.object({
+  logged_in: z.boolean().optional(),
+  synced_at: z.string().optional(),
+  email: z.string().optional(),
+  authuser: z.union([z.string(), z.number()]).optional(),
+  bl: z.string().optional(),
+  api_key: z.string().optional(),
+  f_sid: z.string().optional(),
+  snlm0e: z.string().optional(),
+  server_token: z.string().optional(),
+  page_path: z.string().optional(),
+  agent_supported: z.boolean().optional(),
+  account_locale: z.string().optional(),
+  rpc_prefix: z.string().optional(),
+  pa_host: z.string().optional(),
+  gql_sub_signature: z.string().optional(),
+  available_models: z.array(z.record(z.string(), z.unknown())).optional(),
+  cookie_source: z
+    .object({
+      mode: z.string().optional(),
+      browser: z.string().optional(),
+      profile_id: z.string().optional(),
+      authuser: z.union([z.string(), z.number()]).optional(),
+    })
+    .optional(),
+});
+
+const CATEGORY_RANK: Record<string, number> = {
+  MODE_CATEGORY_ULTRA: 0,
+  MODE_CATEGORY_PRO: 1,
+  MODE_CATEGORY_THINKING: 2,
+  MODE_CATEGORY_FAST_DYNAMIC_THINKING: 3,
+  MODE_CATEGORY_FLASH_PLUS: 4,
+  MODE_CATEGORY_FAST: 5,
+  MODE_CATEGORY_FLASH_LITE: 6,
+  MODE_CATEGORY_AUTO: 7,
+};
+
+const FALLBACK_MODELS: HydratedModel[] = [
+  {
+    id: "auto",
+    alias: "auto",
+    title: "Gemini Auto",
+    description: "Automatic model selection based on your Gemini Web account",
+    category: "MODE_CATEGORY_AUTO",
+  },
+];
+
+function inferModelAlias(title: string, category: string): string | undefined {
+  const lower = title.toLowerCase();
+  if (lower.includes("carbon")) return "carbon";
+  if (lower.includes("neon")) return "neon";
+  if (lower.includes("hydrogen")) return "hydrogen";
+  if (category === "MODE_CATEGORY_ULTRA") return "ultra";
+  if (category === "MODE_CATEGORY_PRO") return "pro";
+  if (category === "MODE_CATEGORY_THINKING") return "thinking";
+  if (category === "MODE_CATEGORY_FAST") return "fast";
+  if (category === "MODE_CATEGORY_AUTO") return "auto";
+  return undefined;
+}
+
+export function hydrateModelsFromSessionState(rawState: unknown): HydratedModel[] {
+  const parsed = rawSessionStateSchema.safeParse(rawState);
+  if (!parsed.success || !parsed.data.available_models?.length) {
+    return [...FALLBACK_MODELS];
+  }
+
+  const hydrated: HydratedModel[] = [];
+  const seenIds = new Set<string>();
+
+  for (const item of parsed.data.available_models) {
+    const rawId = typeof item.id === "string" ? item.id.trim() : "";
+    const rawTitle = typeof item.title === "string" ? item.title.trim() : "";
+    const rawDesc = typeof item.description === "string" ? item.description.trim() : "";
+    const category = typeof item.mode_category === "string" ? item.mode_category.trim() : "";
+    if (!rawId && !rawTitle) continue;
+
+    const modeId = /^[a-f0-9]{16}$/i.test(rawId) ? rawId : undefined;
+    const alias = inferModelAlias(rawTitle, category);
+    const id = modeId ?? alias ?? rawId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    if (!id || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    hydrated.push({
+      id,
+      ...(modeId ? { modeId } : {}),
+      ...(alias ? { alias } : {}),
+      title: rawTitle || alias || id,
+      description: rawDesc || rawTitle || "Gemini Web model",
+      category,
+    });
+  }
+
+  if (hydrated.length === 0) return [...FALLBACK_MODELS];
+
+  return hydrated.sort((a, b) => {
+    const rankA = CATEGORY_RANK[a.category] ?? 10;
+    const rankB = CATEGORY_RANK[b.category] ?? 10;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.title.localeCompare(b.title);
+  });
+}
+
+function readJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extracts a clean Google Cookie header from a pasted cURL command (`-b` / `-H 'cookie: ...'`),
+ * PowerShell `Invoke-WebRequest` snippet, or raw Cookie header string.
+ */
+export function extractCookieHeaderFromRawInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const patterns = [
+    /(?:-b|--cookie)\s+['"]([^'"]+)['"]/i,
+    /-H\s+['"]cookie\s*:\s*([^'"]+)['"]/i,
+    /["']cookie["']\s*[:=]\s*["']([^"']+)["']/i,
+    /^cookie\s*:\s*(.+)$/im,
+  ];
+  for (const pat of patterns) {
+    const m = pat.exec(trimmed);
+    if (m?.[1]?.trim()) {
+      const cleaned = m[1].replace(/\\\r?\n\s*/g, "").trim();
+      if (cleaned.includes("=")) return cleaned;
+    }
+  }
+
+  if (trimmed.includes("__Secure-1PSID=") || trimmed.includes("SAPISID=")) {
+    const singleLine = trimmed.replace(/\r?\n/g, " ").trim();
+    if (!singleLine.startsWith("curl ") && singleLine.includes("=")) {
+      return singleLine;
+    }
+  }
+
+  return null;
+}
+
+export function validatePromptText(prompt: string): void {
+  if (!prompt.trim() || prompt.length > 200_000) {
+    throw new AntigravitlyError(
+      "PROMPT_REJECTED",
+      "Prompts must be between 1 and 200,000 characters.",
+    );
+  }
+}
+
+export interface StreamTurnOptions {
+  modelId?: string;
+  effort?: EffortOption;
+  featureMode?: "chat" | "remy" | "auto";
+  cursor?: ConversationCursor;
+  onThought?: (fullThoughtText: string) => void;
+  onTextDelta?: (accumulatedText: string) => void;
+}
+
+export interface StreamTurnResult {
+  text: string;
+  thoughts: string;
+  modelDisplay: string;
+  elapsedSeconds: number;
+  cursor?: ConversationCursor;
+}
+
+export function createAccountManager(dataRoot: string, settingsStore: SettingsStore) {
+  const accountsRoot = join(dataRoot, "accounts");
+  const lifetime = new AbortController();
+  const usageReader = createGeminiUsageReader();
+
+  const activities = new Map<string, AccountActivity>();
+  const busyAccounts = new Set<string>();
+  const activeTurns = new Map<string, Set<AbortController>>();
+  const profileScans = new Map<string, ProfileScanState>();
+  const activeScanJobs = new Map<string, Promise<void>>();
+  const usageInFlight = new Map<string, Promise<WebUsageSummary>>();
+  const usageCache = new Map<string, { value: WebUsageSummary; expiresAt: number }>();
+  const autoRecoverInFlight = new Map<string, Promise<boolean>>();
+  const autoRecoverLastAttempt = new Map<string, number>();
+  let bulkRecoverInFlight: Promise<number> | null = null;
+  const changeListeners = new Set<() => void>();
+  let closing = false;
+  const AUTO_RECOVER_COOLDOWN_MS = 30_000;
+  const COOKIE_KEEPALIVE_INTERVAL_MS = 12 * 60 * 1000;
+
+  function notifyChange() {
+    for (const listener of changeListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+  }
+
+  function scanKey(browser: BrowserId, profileDir: string): string {
+    return `${browser}::${profileDir}`;
+  }
+
+  async function readAccountRecord(id: string): Promise<SavedAccount> {
+    const filePath = join(accountsRoot, id, "account.json");
+    let raw: string;
+    try {
+      raw = await readFile(filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new AntigravitlyError("ACCOUNT_NOT_FOUND", "Account not found.");
+      }
+      throw error;
+    }
+    return savedAccountSchema.parse(JSON.parse(raw));
+  }
+
+  async function writeAccountRecord(account: SavedAccount): Promise<void> {
+    const accountDir = join(accountsRoot, account.id);
+    await ensurePrivateDir(accountDir);
+    await writePrivateFileAtomic(
+      join(accountDir, "account.json"),
+      JSON.stringify(account, null, 2) + "\n",
+    );
+  }
+
+  async function readAllRecords(): Promise<SavedAccount[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(accountsRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+
+    const loaded = await Promise.all(
+      entries
+        .filter((name) => accountIdSchema.safeParse(name).success)
+        .map(async (id) => {
+          try {
+            return await readAccountRecord(id);
+          } catch {
+            return undefined;
+          }
+        }),
+    );
+
+    return loaded
+      .filter((item): item is SavedAccount => item !== undefined)
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  function toSummary(record: SavedAccount, defaultAccountId: string | null): AccountSummary {
+    return {
+      id: record.id,
+      label: record.label,
+      email: record.email,
+      source: record.source,
+      health: record.health,
+      connected: Boolean(record.sessionDir) && record.health === "connected",
+      isDefault: defaultAccountId === record.id,
+      defaultModelId: record.defaultModelId,
+      availableModels: record.availableModels,
+      lastSyncedAt: record.lastSyncedAt,
+      lastError: record.lastError,
+      activity: activities.get(record.id),
+    };
+  }
+
+  async function resolveEffectiveDefaultAccountId(records: SavedAccount[]): Promise<string | null> {
+    const settings = await settingsStore.read();
+    if (
+      settings.defaultAccountId &&
+      records.some((acc) => acc.id === settings.defaultAccountId)
+    ) {
+      return settings.defaultAccountId;
+    }
+    const firstConnected = records.find((acc) => Boolean(acc.sessionDir) && acc.health === "connected");
+    return firstConnected?.id ?? records[0]?.id ?? null;
+  }
+
+  function parseDiskGemState(rawObj: unknown, fallbackSlot: string): GemSessionState | null {
+    const parsed = rawSessionStateSchema.safeParse(rawObj);
+    if (!parsed.success || parsed.data.logged_in !== true) return null;
+    const d = parsed.data;
+    const authuser = d.authuser !== undefined ? String(d.authuser) : fallbackSlot;
+    return {
+      logged_in: true,
+      synced_at: d.synced_at || new Date().toISOString(),
+      email: (d.email ?? "").trim().toLowerCase(),
+      authuser,
+      bl: d.bl ?? "",
+      api_key: d.api_key ?? "",
+      f_sid: d.f_sid ?? "",
+      snlm0e: d.snlm0e ?? "",
+      server_token: d.server_token ?? "",
+      page_path: d.page_path ?? "/agent",
+      agent_supported: d.agent_supported !== false,
+      account_locale: d.account_locale ?? "en",
+      rpc_prefix: d.rpc_prefix ?? (authuser === "0" ? "/_/BardChatUi" : `/u/${authuser}/_/BardChatUi`),
+      pa_host: d.pa_host ?? "https://geminiweb-pa.clients6.google.com",
+      ...(d.gql_sub_signature ? { gql_sub_signature: d.gql_sub_signature } : {}),
+      available_models: (d.available_models ?? []).map((m) => ({
+        id: String(m.id ?? ""),
+        title: String(m.title ?? ""),
+        description: String(m.description ?? ""),
+        mode_category: String(m.mode_category ?? ""),
+      })),
+    };
+  }
+
+  async function enrichDiscoveredAccounts(
+    probed: Array<{ email: string; canonicalEmail: string; slot: string }>,
+  ): Promise<DiscoveredSlotAccount[]> {
+    const existing = await readAllRecords();
+    return probed.map((entry) => {
+      const match = existing.find((saved) => googleEmailsMatch(saved.email, entry.email));
+      return {
+        email: entry.email,
+        canonicalEmail: entry.canonicalEmail,
+        slot: entry.slot,
+        alreadyConnectedAccountId: match?.id ?? null,
+      };
+    });
+  }
+
+  async function performBrowserProfileScan(
+    browser: BrowserId,
+    profileDir: string,
+  ): Promise<DiscoveredSlotAccount[]> {
+    const gemBrowser = resolveGemBrowserArg(browser);
+    if (!gemBrowser) {
+      if (process.platform === "win32") {
+        throw new AntigravitlyError(
+          "APP_BOUND_ENCRYPTION",
+          "Automatic browser cookie extraction is blocked on Windows (Chrome v127+ App-Bound Encryption). Switch to Import via Copy as cURL below.",
+        );
+      }
+      throw new AntigravitlyError(
+        "BROWSER_COOKIE_BLOCKED",
+        `Automatic cookie extraction is not supported for ${browser}. Switch to Import via Copy as cURL below.`,
+      );
+    }
+
+    const { cookie } = await extractChromiumGoogleCookies(browser, profileDir);
+    const probed = await probeSignedInSlots(cookie, lifetime.signal, { maxSlots: 10 });
+    if (probed.length === 0) {
+      throw new AntigravitlyError(
+        "NO_SIGNED_IN_ACCOUNTS",
+        "No active Gemini Web Google accounts were found in this browser profile. Sign in at gemini.google.com in this profile and scan again.",
+      );
+    }
+    return enrichDiscoveredAccounts(probed);
+  }
+
+  function pickDefaultModelId(models: HydratedModel[], preferred?: string): string {
+    if (preferred && models.some((m) => m.id === preferred)) return preferred;
+    return models[0]?.id ?? "auto";
+  }
+
+  async function persistSyncedSession(
+    sessionPath: string,
+    cookie: string,
+    state: GemSessionState,
+  ): Promise<void> {
+    await ensurePrivateDir(sessionPath);
+    await writePrivateFileAtomic(join(sessionPath, "cookie.txt"), `${cookie.trim()}\n`);
+    await writePrivateFileAtomic(
+      join(sessionPath, "session_state.json"),
+      `${JSON.stringify(state, null, 2)}\n`,
+    );
+  }
+
+  async function connectSingleBrowserSelection(input: {
+    browser: BrowserId;
+    browserName: string;
+    profileDir: string;
+    profileName: string;
+    email: string;
+    slot: string;
+    label?: string;
+    existingAccount?: SavedAccount;
+  }): Promise<SavedAccount> {
+    const gemBrowser = resolveGemBrowserArg(input.browser);
+    if (!gemBrowser) {
+      throw new AntigravitlyError(
+        process.platform === "win32" ? "APP_BOUND_ENCRYPTION" : "BROWSER_COOKIE_BLOCKED",
+        process.platform === "win32"
+          ? "Automatic cookie extraction is unavailable on Windows due to App-Bound Encryption. Use Import via Copy as cURL instead."
+          : `Automatic cookie extraction is unavailable for ${input.browserName}. Use Import via Copy as cURL instead.`,
+      );
+    }
+
+    const id = input.existingAccount?.id ?? randomUUID();
+    const accountDir = join(accountsRoot, id);
+    await ensurePrivateDir(accountDir);
+
+    const newSessionDirName = `session-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const newSessionPath = join(accountDir, newSessionDirName);
+    await ensurePrivateDir(newSessionPath);
+
+    let committed = false;
+    try {
+      const { cookie } = await extractChromiumGoogleCookies(input.browser, input.profileDir);
+      const state = await syncGeminiSessionState({
+        cookie,
+        slot: input.slot,
+        cookieSource: {
+          mode: "chrome",
+          browser: gemBrowser,
+          profile_id: input.profileDir,
+          authuser: input.slot,
+          refreshed_at: new Date().toISOString(),
+        },
+        signal: lifetime.signal,
+      });
+
+      if (!googleEmailsMatch(state.email, input.email)) {
+        throw new AntigravitlyError(
+          "EMAIL_MISMATCH",
+          `Slot u/${input.slot} resolved to ${state.email} instead of ${input.email}. Re-scan the profile and select the intended account.`,
+        );
+      }
+      if (Number(state.authuser) !== Number(input.slot)) {
+        throw new AntigravitlyError(
+          "SLOT_MISMATCH",
+          `Expected sign-in slot u/${input.slot}, but Google served slot u/${state.authuser}. Re-scan the profile so Antigravitly binds the exact slot.`,
+        );
+      }
+
+      await persistSyncedSession(newSessionPath, cookie, state);
+      const hydratedModels = hydrateModelsFromSessionState(state);
+
+      const source: AccountSource = {
+        kind: "browser",
+        browser: input.browser,
+        browserName: input.browserName,
+        profileDir: input.profileDir,
+        profileName: input.profileName,
+        slot: state.authuser,
+      };
+
+      const saved: SavedAccount = {
+        id,
+        label:
+          input.label?.trim() ||
+          input.existingAccount?.label ||
+          defaultAccountLabel(state.email),
+        email: state.email,
+        source,
+        health: "connected",
+        defaultModelId: pickDefaultModelId(hydratedModels, input.existingAccount?.defaultModelId),
+        availableModels: hydratedModels,
+        lastSyncedAt: new Date().toISOString(),
+        lastError: null,
+        sessionDir: newSessionDirName,
+      };
+
+      await writeAccountRecord(saved);
+      committed = true;
+
+      if (input.existingAccount?.sessionDir && input.existingAccount.sessionDir !== newSessionDirName) {
+        await rm(join(accountDir, input.existingAccount.sessionDir), {
+          recursive: true,
+          force: true,
+        }).catch(() => {});
+      }
+
+      usageCache.delete(id);
+      return saved;
+    } finally {
+      if (!committed) {
+        await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Silently re-extracts fresh cookies from the bound local browser profile (~30ms SQLite WAL
+   * read + ~400ms WIZ sync) for an expired browser-linked account.
+   */
+  async function autoRecoverBrowserAccount(id: string): Promise<boolean> {
+    if (closing || busyAccounts.has(id)) return false;
+    const existing = autoRecoverInFlight.get(id);
+    if (existing) return existing;
+
+    const lastAt = autoRecoverLastAttempt.get(id) ?? 0;
+    if (Date.now() - lastAt < AUTO_RECOVER_COOLDOWN_MS) return false;
+    autoRecoverLastAttempt.set(id, Date.now());
+
+    const job = (async () => {
+      let record: SavedAccount;
+      try {
+        record = await readAccountRecord(id);
+      } catch {
+        return false;
+      }
+      if (record.source.kind !== "browser" || record.health === "disconnected") {
+        return false;
+      }
+      busyAccounts.add(id);
+      activities.set(id, { status: "running", action: "reconnect" });
+      try {
+        await connectSingleBrowserSelection({
+          browser: record.source.browser,
+          browserName: record.source.browserName,
+          profileDir: record.source.profileDir,
+          profileName: record.source.profileName,
+          email: record.email,
+          slot: record.source.slot,
+          label: record.label,
+          existingAccount: record,
+        });
+        notifyChange();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        activities.delete(id);
+        busyAccounts.delete(id);
+      }
+    })().finally(() => {
+      autoRecoverInFlight.delete(id);
+    });
+
+    autoRecoverInFlight.set(id, job);
+    return job;
+  }
+
+  async function reconnectExpiredBrowserAccounts(): Promise<number> {
+    if (closing) return 0;
+    if (bulkRecoverInFlight) return bulkRecoverInFlight;
+
+    bulkRecoverInFlight = (async () => {
+      const records = await readAllRecords();
+      const candidates = records.filter(
+        (r) => r.source.kind === "browser" && (r.health === "expired" || r.health === "error"),
+      );
+      let recovered = 0;
+      for (const rec of candidates) {
+        if (closing) break;
+        autoRecoverLastAttempt.delete(rec.id);
+        if (await autoRecoverBrowserAccount(rec.id)) {
+          recovered += 1;
+        }
+      }
+      return recovered;
+    })().finally(() => {
+      bulkRecoverInFlight = null;
+    });
+
+    return bulkRecoverInFlight;
+  }
+
+  async function runCookieKeepalivePass(): Promise<void> {
+    if (closing) return;
+    const records = await readAllRecords();
+    let anyUpdated = false;
+    for (const record of records) {
+      if (closing || !record.sessionDir || record.health !== "connected") continue;
+      if (busyAccounts.has(record.id)) continue;
+      const cookiePath = join(accountsRoot, record.id, record.sessionDir, "cookie.txt");
+      let cookie = "";
+      try {
+        cookie = (await readFile(cookiePath, "utf8")).trim();
+      } catch {
+        continue;
+      }
+      if (!cookie) continue;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const rotated = await rotateGoogleCookies(cookie, controller.signal);
+        if (rotated.ok && rotated.changed) {
+          await writePrivateFileAtomic(cookiePath, `${rotated.cookie}\n`);
+          anyUpdated = true;
+        } else if (!rotated.ok && (rotated.status === 401 || rotated.status === 403)) {
+          if (record.source.kind === "browser") {
+            await autoRecoverBrowserAccount(record.id);
+          }
+        }
+      } catch {
+        // Ignore transient network errors during background keepalive.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (anyUpdated) {
+      notifyChange();
+    }
+  }
+
+  const keepaliveTimer = setInterval(() => {
+    void runCookieKeepalivePass().catch(() => {});
+  }, COOKIE_KEEPALIVE_INTERVAL_MS);
+  (keepaliveTimer as unknown as { unref?: () => void }).unref?.();
+
+  async function loadAccountCredentialsById(accountId?: string | null): Promise<{
+    accountId: string;
+    label: string;
+    email: string;
+    slot: string;
+    cookie: string;
+    state: GemSessionState;
+  } | null> {
+    const records = await readAllRecords();
+    const defaultId = await resolveEffectiveDefaultAccountId(records);
+    const wanted = accountId?.trim() || defaultId;
+    const target =
+      (wanted
+        ? records.find((r) => r.id === wanted && Boolean(r.sessionDir) && r.health === "connected")
+        : undefined) ??
+      records.find((r) => Boolean(r.sessionDir) && r.health === "connected");
+    if (!target || !target.sessionDir) return null;
+
+    const sessionDir = join(accountsRoot, target.id, target.sessionDir);
+    try {
+      const [cookieRaw, stateRaw] = await Promise.all([
+        readFile(join(sessionDir, "cookie.txt"), "utf8"),
+        readFile(join(sessionDir, "session_state.json"), "utf8"),
+      ]);
+      const cookie = cookieRaw.trim();
+      const state = parseDiskGemState(readJsonSafe(stateRaw), target.source.slot);
+      if (!cookie || !state) return null;
+      return {
+        accountId: target.id,
+        label: target.label,
+        email: target.email,
+        slot: target.source.slot,
+        cookie,
+        state,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return {
+    onChange(listener: () => void) {
+      changeListeners.add(listener);
+      return () => {
+        changeListeners.delete(listener);
+      };
+    },
+
+    async list(): Promise<{ accounts: AccountSummary[]; defaultAccountId: string | null }> {
+      const records = await readAllRecords();
+      const defaultAccountId = await resolveEffectiveDefaultAccountId(records);
+      return {
+        accounts: records.map((record) => toSummary(record, defaultAccountId)),
+        defaultAccountId,
+      };
+    },
+
+    async getAccountCredentials(accountId?: string | null) {
+      return loadAccountCredentialsById(accountId);
+    },
+
+    async getAccountSessionPaths(accountId: string): Promise<{
+      accountId: string;
+      label: string;
+      email: string;
+      slot: string;
+      cookiePath: string;
+      statePath: string;
+    } | null> {
+      let record: SavedAccount;
+      try {
+        record = await readAccountRecord(accountId);
+      } catch {
+        return null;
+      }
+      if (!record.sessionDir || record.health !== "connected") return null;
+      const sessionDir = join(accountsRoot, record.id, record.sessionDir);
+      const cookiePath = join(sessionDir, "cookie.txt");
+      const statePath = join(sessionDir, "session_state.json");
+      try {
+        await access(cookiePath, constants.R_OK);
+        await access(statePath, constants.R_OK);
+      } catch {
+        return null;
+      }
+      return {
+        accountId: record.id,
+        label: record.label,
+        email: record.email,
+        slot: record.source.slot,
+        cookiePath,
+        statePath,
+      };
+    },
+
+    async getActiveAccountSessionPaths() {
+      const records = await readAllRecords();
+      const defaultId = await resolveEffectiveDefaultAccountId(records);
+      const target =
+        records.find((r) => r.id === defaultId && Boolean(r.sessionDir) && r.health === "connected") ??
+        records.find((r) => Boolean(r.sessionDir) && r.health === "connected");
+      if (!target) return null;
+      return this.getAccountSessionPaths(target.id);
+    },
+
+    getProfileScan(browser: BrowserId, profileDir: string): ProfileScanState {
+      return profileScans.get(scanKey(browser, profileDir)) ?? { status: "idle" };
+    },
+
+    scanBrowserProfile(browser: BrowserId, profileDir: string): { accepted: true } {
+      const key = scanKey(browser, profileDir);
+      if (profileScans.get(key)?.status === "running") {
+        return { accepted: true };
+      }
+      if (closing) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "Plugin is shutting down.");
+      }
+      profileScans.set(key, { status: "running", browser, profileDir });
+      const job = performBrowserProfileScan(browser, profileDir)
+        .then((accounts) => {
+          profileScans.set(key, {
+            status: "ready",
+            browser,
+            profileDir,
+            accounts,
+            scannedAt: new Date().toISOString(),
+          });
+        })
+        .catch((error: unknown) => {
+          const diag = toPublicDiagnostic(
+            error,
+            "Could not scan signed-in Google accounts for this browser profile.",
+          );
+          profileScans.set(key, {
+            status: "error",
+            browser,
+            profileDir,
+            code: diag.code,
+            message: diag.message,
+          });
+        })
+        .finally(() => {
+          activeScanJobs.delete(key);
+        });
+      activeScanJobs.set(key, job);
+      return { accepted: true };
+    },
+
+    async connectBrowserAccounts(input: {
+      browser: BrowserId;
+      browserName: string;
+      profileDir: string;
+      profileName: string;
+      selections: Array<{ email: string; slot: string; label?: string }>;
+    }): Promise<AccountSummary[]> {
+      if (closing) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "Plugin is shutting down.");
+      }
+
+      const existingRecords = await readAllRecords();
+      const connectedRecords: SavedAccount[] = [];
+
+      for (const selection of input.selections) {
+        const existingMatch = existingRecords.find((record) =>
+          googleEmailsMatch(record.email, selection.email),
+        );
+        const saved = await connectSingleBrowserSelection({
+          browser: input.browser,
+          browserName: input.browserName,
+          profileDir: input.profileDir,
+          profileName: input.profileName,
+          email: selection.email,
+          slot: selection.slot,
+          label: selection.label,
+          existingAccount: existingMatch,
+        });
+        connectedRecords.push(saved);
+      }
+
+      const settings = await settingsStore.read();
+      if (!settings.defaultAccountId && connectedRecords[0]) {
+        await settingsStore.update({ defaultAccountId: connectedRecords[0].id });
+      }
+
+      notifyChange();
+      const all = await readAllRecords();
+      const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+      return connectedRecords.map((record) => toSummary(record, defaultAccountId));
+    },
+
+    async inspectCurl(rawInput: string): Promise<CurlInspectResult> {
+      const detectedSlot = extractAuthuserFromRawInput(rawInput);
+      const cookie = extractCookieHeaderFromRawInput(rawInput);
+      if (!cookie || !checkCookieHealth(cookie).signingOk) {
+        throw new AntigravitlyError(
+          "INVALID_CURL_OR_COOKIE",
+          "Could not extract Google session cookies (__Secure-1PSID / SAPISID) from the pasted text. Copy a gemini.google.com request as cURL from DevTools and try again.",
+        );
+      }
+
+      const probed = await probeSignedInSlots(cookie, lifetime.signal, {
+        maxSlots: 10,
+        preferredSlot: detectedSlot,
+      });
+      if (probed.length === 0) {
+        throw new AntigravitlyError(
+          "NO_SIGNED_IN_ACCOUNTS",
+          "The pasted cookies are valid in format, but no signed-in Gemini Web account responded. Refresh gemini.google.com while signed in and copy a fresh cURL request.",
+        );
+      }
+
+      const accounts = await enrichDiscoveredAccounts(probed);
+      return { detectedSlot, accounts };
+    },
+
+    async importCurlAccount(input: {
+      rawInput: string;
+      slot: string;
+      email: string;
+      label?: string;
+      replaceAccountId?: string;
+    }): Promise<AccountSummary> {
+      if (closing) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "Plugin is shutting down.");
+      }
+
+      const cookie = extractCookieHeaderFromRawInput(input.rawInput);
+      if (!cookie || !checkCookieHealth(cookie).signingOk) {
+        throw new AntigravitlyError(
+          "INVALID_CURL_OR_COOKIE",
+          "Could not parse Google cookies from the pasted cURL or cookie header.",
+        );
+      }
+
+      const existingRecords = await readAllRecords();
+      const existingAccount = input.replaceAccountId
+        ? await readAccountRecord(input.replaceAccountId)
+        : existingRecords.find((record) => googleEmailsMatch(record.email, input.email));
+
+      const id = existingAccount?.id ?? randomUUID();
+      if (busyAccounts.has(id)) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "An operation is already running for this account.");
+      }
+
+      busyAccounts.add(id);
+      activities.set(id, { status: "running", action: "import" });
+
+      const accountDir = join(accountsRoot, id);
+      await ensurePrivateDir(accountDir);
+      const newSessionDirName = `session-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const newSessionPath = join(accountDir, newSessionDirName);
+      await ensurePrivateDir(newSessionPath);
+
+      let committed = false;
+      try {
+        const state = await syncGeminiSessionState({
+          cookie,
+          slot: input.slot,
+          signal: lifetime.signal,
+        });
+
+        if (!googleEmailsMatch(state.email, input.email)) {
+          throw new AntigravitlyError(
+            "EMAIL_MISMATCH",
+            `Slot u/${input.slot} resolved to ${state.email} instead of ${input.email}.`,
+          );
+        }
+
+        await persistSyncedSession(newSessionPath, cookie, state);
+        const hydratedModels = hydrateModelsFromSessionState(state);
+
+        const saved: SavedAccount = {
+          id,
+          label:
+            input.label?.trim() ||
+            existingAccount?.label ||
+            defaultAccountLabel(state.email),
+          email: state.email,
+          source: { kind: "curl", slot: state.authuser },
+          health: "connected",
+          defaultModelId: pickDefaultModelId(hydratedModels, existingAccount?.defaultModelId),
+          availableModels: hydratedModels,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+          sessionDir: newSessionDirName,
+        };
+
+        await writeAccountRecord(saved);
+        committed = true;
+
+        if (existingAccount?.sessionDir && existingAccount.sessionDir !== newSessionDirName) {
+          await rm(join(accountDir, existingAccount.sessionDir), {
+            recursive: true,
+            force: true,
+          }).catch(() => {});
+        }
+
+        const settings = await settingsStore.read();
+        if (!settings.defaultAccountId) {
+          await settingsStore.update({ defaultAccountId: saved.id });
+        }
+
+        usageCache.delete(id);
+        notifyChange();
+
+        const all = await readAllRecords();
+        const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+        return toSummary(saved, defaultAccountId);
+      } finally {
+        activities.delete(id);
+        busyAccounts.delete(id);
+        if (!committed) {
+          await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    },
+
+    async refresh(id: string): Promise<AccountSummary> {
+      if (busyAccounts.has(id) || activeTurns.has(id)) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "This account already has an operation in progress.");
+      }
+
+      const record = await readAccountRecord(id);
+      if (!record.sessionDir) {
+        throw new AntigravitlyError(
+          "SESSION_EXPIRED",
+          "This account is disconnected. Click Reconnect to restore it.",
+        );
+      }
+
+      const sessionPath = join(accountsRoot, id, record.sessionDir);
+      busyAccounts.add(id);
+      activities.set(id, { status: "running", action: "refresh" });
+      try {
+        const cookie = (await readFile(join(sessionPath, "cookie.txt"), "utf8")).trim();
+        const state = await syncGeminiSessionState({
+          cookie,
+          slot: record.source.slot,
+          ...(record.source.kind === "browser"
+            ? {
+                cookieSource: {
+                  mode: "chrome",
+                  browser: resolveGemBrowserArg(record.source.browser) ?? record.source.browser,
+                  profile_id: record.source.profileDir,
+                  authuser: record.source.slot,
+                  refreshed_at: new Date().toISOString(),
+                },
+              }
+            : {}),
+          signal: lifetime.signal,
+        });
+
+        await persistSyncedSession(sessionPath, cookie, state);
+        const hydratedModels = hydrateModelsFromSessionState(state);
+
+        const updated: SavedAccount = {
+          ...record,
+          health: "connected",
+          availableModels: hydratedModels,
+          defaultModelId: pickDefaultModelId(hydratedModels, record.defaultModelId),
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        };
+        await writeAccountRecord(updated);
+        usageCache.delete(id);
+        notifyChange();
+
+        const all = await readAllRecords();
+        const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+        return toSummary(updated, defaultAccountId);
+      } catch (error) {
+        const diag = toPublicDiagnostic(error, "Could not refresh this Gemini Web session.");
+        await writeAccountRecord({
+          ...record,
+          health: diag.code === "SESSION_EXPIRED" ? "expired" : "error",
+          lastError: diag,
+        }).catch(() => {});
+        notifyChange();
+        throw error;
+      } finally {
+        activities.delete(id);
+        busyAccounts.delete(id);
+      }
+    },
+
+    async reconnect(id: string): Promise<AccountSummary> {
+      if (busyAccounts.has(id) || activeTurns.has(id)) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "Wait for active turns on this account to finish before reconnecting.");
+      }
+
+      const record = await readAccountRecord(id);
+      if (record.source.kind !== "browser") {
+        throw new AntigravitlyError(
+          "BROWSER_COOKIE_BLOCKED",
+          "This account was imported via Copy as cURL. Use Import via Copy as cURL to refresh its cookies.",
+        );
+      }
+
+      busyAccounts.add(id);
+      activities.set(id, { status: "running", action: "reconnect" });
+      try {
+        const updated = await connectSingleBrowserSelection({
+          browser: record.source.browser,
+          browserName: record.source.browserName,
+          profileDir: record.source.profileDir,
+          profileName: record.source.profileName,
+          email: record.email,
+          slot: record.source.slot,
+          label: record.label,
+          existingAccount: record,
+        });
+        notifyChange();
+        const all = await readAllRecords();
+        const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+        return toSummary(updated, defaultAccountId);
+      } catch (error) {
+        const diag = toPublicDiagnostic(error, "Could not reconnect this account.");
+        await writeAccountRecord({
+          ...record,
+          health: diag.code === "SESSION_EXPIRED" ? "expired" : "error",
+          lastError: diag,
+        }).catch(() => {});
+        notifyChange();
+        throw error;
+      } finally {
+        activities.delete(id);
+        busyAccounts.delete(id);
+      }
+    },
+
+    async update(
+      id: string,
+      patch: { label?: string; defaultModelId?: string },
+    ): Promise<AccountSummary> {
+      const record = await readAccountRecord(id);
+      const nextLabel = patch.label?.trim() || record.label;
+      let nextModelId = record.defaultModelId;
+      if (patch.defaultModelId) {
+        const valid = record.availableModels.some((m) => m.id === patch.defaultModelId);
+        if (!valid) {
+          throw new AntigravitlyError(
+            "UPSTREAM_ERROR",
+            "Selected model is not available on this account.",
+          );
+        }
+        nextModelId = patch.defaultModelId;
+      }
+
+      const updated: SavedAccount = {
+        ...record,
+        label: nextLabel,
+        defaultModelId: nextModelId,
+      };
+      await writeAccountRecord(updated);
+      notifyChange();
+
+      const all = await readAllRecords();
+      const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+      return toSummary(updated, defaultAccountId);
+    },
+
+    async setDefault(id: string): Promise<string> {
+      await readAccountRecord(id);
+      await settingsStore.update({ defaultAccountId: id });
+      notifyChange();
+      return id;
+    },
+
+    async disconnect(id: string): Promise<{ accepted: true }> {
+      if (busyAccounts.has(id) || activeTurns.has(id) || usageInFlight.has(id)) {
+        throw new AntigravitlyError(
+          "ACCOUNT_BUSY",
+          "Wait for current operations on this account to finish before disconnecting.",
+        );
+      }
+      busyAccounts.add(id);
+      try {
+        const record = await readAccountRecord(id);
+        if (record.sessionDir) {
+          await rm(join(accountsRoot, id, record.sessionDir), {
+            recursive: true,
+            force: true,
+          }).catch(() => {});
+        }
+        const { sessionDir: _removed, ...rest } = record;
+        await writeAccountRecord({
+          ...rest,
+          health: "disconnected",
+          lastError: null,
+        });
+        usageCache.delete(id);
+        notifyChange();
+        return { accepted: true };
+      } finally {
+        busyAccounts.delete(id);
+      }
+    },
+
+    async remove(id: string): Promise<{ accepted: true }> {
+      if (busyAccounts.has(id) || activeTurns.has(id)) {
+        throw new AntigravitlyError(
+          "ACCOUNT_BUSY",
+          "Wait for active sessions on this account to finish before removing it.",
+        );
+      }
+      busyAccounts.add(id);
+      try {
+        await rm(join(accountsRoot, id), { recursive: true, force: true });
+        usageCache.delete(id);
+        const settings = await settingsStore.read();
+        if (settings.defaultAccountId === id) {
+          const remaining = await readAllRecords();
+          await settingsStore.update({
+            defaultAccountId: remaining[0]?.id ?? null,
+          });
+        }
+        notifyChange();
+        return { accepted: true };
+      } finally {
+        busyAccounts.delete(id);
+      }
+    },
+
+    async getUsage(id: string, options: { force?: boolean } = {}): Promise<WebUsageSummary> {
+      if (busyAccounts.has(id)) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "This account is currently being updated.");
+      }
+
+      if (!options.force) {
+        const cached = usageCache.get(id);
+        if (cached && cached.expiresAt > Date.now()) {
+          return cached.value;
+        }
+      }
+
+      const existingRequest = usageInFlight.get(id);
+      if (existingRequest) return existingRequest;
+
+      const pending = (async () => {
+        const record = await readAccountRecord(id);
+        if (!record.sessionDir) {
+          throw new AntigravitlyError(
+            "SESSION_EXPIRED",
+            "Connect this account before checking Gemini Web usage.",
+          );
+        }
+        const sessionPath = join(accountsRoot, id, record.sessionDir);
+        const cookie = (await readFile(join(sessionPath, "cookie.txt"), "utf8")).trim();
+        if (!cookie) {
+          throw new AntigravitlyError(
+            "SESSION_EXPIRED",
+            "Saved session cookie is empty. Click Reconnect on this account.",
+          );
+        }
+
+        try {
+          const usage = await usageReader(cookie, record.email, record.source.slot, lifetime.signal);
+          usageCache.set(id, { value: usage, expiresAt: Date.now() + 60_000 });
+          if (record.health !== "connected" || record.lastError !== null) {
+            await writeAccountRecord({ ...record, health: "connected", lastError: null });
+            notifyChange();
+          }
+          return usage;
+        } catch (error) {
+          if (error instanceof AntigravitlyError && error.code === "SESSION_EXPIRED") {
+            if (record.source.kind === "browser" && (await autoRecoverBrowserAccount(id))) {
+              const refreshed = await readAccountRecord(id);
+              if (refreshed.sessionDir) {
+                const freshCookie = (
+                  await readFile(join(accountsRoot, id, refreshed.sessionDir, "cookie.txt"), "utf8")
+                ).trim();
+                if (freshCookie) {
+                  const retriedUsage = await usageReader(
+                    freshCookie,
+                    refreshed.email,
+                    refreshed.source.slot,
+                    lifetime.signal,
+                  );
+                  usageCache.set(id, { value: retriedUsage, expiresAt: Date.now() + 60_000 });
+                  return retriedUsage;
+                }
+              }
+            }
+            await writeAccountRecord({
+              ...record,
+              health: "expired",
+              lastError: { code: error.code, message: error.message },
+            }).catch(() => {});
+            notifyChange();
+          }
+          throw error;
+        }
+      })().finally(() => {
+        usageInFlight.delete(id);
+      });
+
+      usageInFlight.set(id, pending);
+      return pending;
+    },
+
+    async streamTurn(
+      id: string,
+      prompt: string,
+      parentSignal: AbortSignal,
+      options: StreamTurnOptions = {},
+      _retriedAfterRecover = false,
+    ): Promise<StreamTurnResult> {
+      validatePromptText(prompt);
+      if (closing || busyAccounts.has(id)) {
+        throw new AntigravitlyError(
+          "ACCOUNT_BUSY",
+          "This account is currently reconnecting or updating. Try again in a moment.",
+        );
+      }
+
+      const turnController = new AbortController();
+      const onParentAbort = () => turnController.abort();
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      if (parentSignal.aborted) turnController.abort();
+
+      const accountTurnSet = activeTurns.get(id) ?? new Set<AbortController>();
+      accountTurnSet.add(turnController);
+      activeTurns.set(id, accountTurnSet);
+
+      let shouldRetryAfterRecover = false;
+      try {
+        let record = await readAccountRecord(id);
+        if (
+          (!record.sessionDir || record.health !== "connected") &&
+          !_retriedAfterRecover &&
+          record.source.kind === "browser" &&
+          record.health !== "disconnected"
+        ) {
+          if (await autoRecoverBrowserAccount(id)) {
+            record = await readAccountRecord(id);
+          }
+        }
+        if (!record.sessionDir || record.health === "disconnected") {
+          throw new AntigravitlyError(
+            "SESSION_EXPIRED",
+            "This account is disconnected. Open Settings > Plugins > Antigravitly and click Reconnect.",
+          );
+        }
+
+        const creds = await loadAccountCredentialsById(id);
+        if (!creds) {
+          throw new AntigravitlyError(
+            "SESSION_EXPIRED",
+            "Saved session state is missing. Click Reconnect on this account.",
+          );
+        }
+
+        const selectedModelId = options.modelId ?? record.defaultModelId;
+        const hydrated = record.availableModels.find((m) => m.id === selectedModelId);
+        const effort = options.effort ?? (await settingsStore.read()).defaultEffort;
+
+        try {
+          const result = await streamGemTurn({
+            prompt,
+            state: creds.state,
+            cookie: creds.cookie,
+            modelId: hydrated?.modeId ?? hydrated?.alias ?? selectedModelId,
+            effort,
+            featureMode: options.featureMode ?? "auto",
+            autoDelete: true,
+            signal: turnController.signal,
+            onThought: options.onThought,
+            onTextDelta(_delta, accumulated) {
+              options.onTextDelta?.(accumulated);
+            },
+          });
+
+          if (!result.text.trim()) {
+            throw new AntigravitlyError("UPSTREAM_ERROR", "Gemini Web returned an empty response.");
+          }
+
+          const nextCursor = conversationCursorSchema.safeParse({
+            conversationId: result.conversationId || options.cursor?.conversationId,
+            requestId:
+              result.requestId && opaqueIdSchema.safeParse(result.requestId).success
+                ? result.requestId
+                : undefined,
+            responseId:
+              result.responseId && opaqueIdSchema.safeParse(result.responseId).success
+                ? result.responseId
+                : undefined,
+          });
+
+          return {
+            text: result.text.slice(0, 120_000),
+            thoughts: result.thoughts.slice(0, 60_000),
+            modelDisplay: result.modelDisplay || hydrated?.title || selectedModelId,
+            elapsedSeconds: result.elapsedSeconds,
+            cursor: nextCursor.success ? nextCursor.data : options.cursor,
+          };
+        } catch (err) {
+          if (
+            err instanceof AntigravitlyError &&
+            err.code === "SESSION_EXPIRED" &&
+            !_retriedAfterRecover &&
+            record.source.kind === "browser" &&
+            (await autoRecoverBrowserAccount(id))
+          ) {
+            shouldRetryAfterRecover = true;
+            return undefined as unknown as StreamTurnResult;
+          }
+          if (err instanceof AntigravitlyError && err.code === "SESSION_EXPIRED") {
+            await writeAccountRecord({
+              ...record,
+              health: "expired",
+              lastError: { code: err.code, message: err.message },
+            }).catch(() => {});
+            notifyChange();
+          }
+          throw err;
+        }
+      } finally {
+        parentSignal.removeEventListener("abort", onParentAbort);
+        accountTurnSet.delete(turnController);
+        if (accountTurnSet.size === 0) activeTurns.delete(id);
+      }
+
+      if (shouldRetryAfterRecover) {
+        return this.streamTurn(id, prompt, parentSignal, options, true);
+      }
+      throw new AntigravitlyError("UPSTREAM_ERROR", "Gemini Web turn ended unexpectedly.");
+    },
+
+    async listWebConversations(
+      id: string,
+      options: { limit?: number; timeoutMs?: number } = {},
+    ): Promise<GeminiWebConversationEntry[] | null> {
+      const creds = await loadAccountCredentialsById(id);
+      if (!creds) return null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 6000);
+      try {
+        let snlm0e = creds.state.snlm0e;
+        let bl = creds.state.bl;
+        let fSid = creds.state.f_sid;
+        if (!snlm0e) {
+          const pageInfo = await readGeminiAccountPage(creds.cookie, creds.slot, controller.signal);
+          const fresh = parseWizSessionTokens(pageInfo.page);
+          snlm0e = fresh.snlm0e;
+          bl = bl || fresh.bl;
+          fSid = fSid || fresh.fSid;
+        }
+        if (!snlm0e) return null;
+        const res = await listGeminiWebConversations({
+          cookie: creds.cookie,
+          slot: creds.slot,
+          snlm0e,
+          bl,
+          fSid,
+          rpcPrefix: creds.state.rpc_prefix,
+          limit: options.limit ?? 15,
+          signal: controller.signal,
+        });
+        return res.ok ? res.conversations : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
+    async deleteWebConversation(id: string, conversationId: string): Promise<boolean> {
+      const cleanConvId = conversationId.trim();
+      if (!/^c_[0-9a-f]{8,}$/i.test(cleanConvId)) return false;
+      const creds = await loadAccountCredentialsById(id);
+      if (!creds) return false;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        let snlm0e = creds.state.snlm0e;
+        let bl = creds.state.bl;
+        let fSid = creds.state.f_sid;
+        if (!snlm0e) {
+          const pageInfo = await readGeminiAccountPage(creds.cookie, creds.slot, controller.signal);
+          const fresh = parseWizSessionTokens(pageInfo.page);
+          snlm0e = fresh.snlm0e;
+          bl = bl || fresh.bl;
+          fSid = fSid || fresh.fSid;
+        }
+        if (!snlm0e) return false;
+        return await deleteGeminiWebConversation({
+          conversationId: cleanConvId,
+          cookie: creds.cookie,
+          slot: creds.slot,
+          snlm0e,
+          bl,
+          fSid,
+          rpcPrefix: creds.state.rpc_prefix,
+          signal: controller.signal,
+        });
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
+    autoRecoverBrowserAccount,
+    reconnectExpiredBrowserAccounts,
+
+    async close(): Promise<void> {
+      closing = true;
+      clearInterval(keepaliveTimer);
+      lifetime.abort();
+      for (const turnSet of activeTurns.values()) {
+        for (const controller of turnSet) {
+          controller.abort();
+        }
+      }
+      await Promise.allSettled([...activeScanJobs.values()]);
+    },
+  };
+}
+
+export type AccountManager = ReturnType<typeof createAccountManager>;

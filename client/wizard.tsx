@@ -1,0 +1,893 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { openExternalUrl, useRpc } from "@getpaseo/plugin/client";
+import { SettingsSelect, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
+import {
+  agyCancelLoginRpc,
+  agyCompleteLoginRpc,
+  agyStartLoginRpc,
+  connectBrowserAccountsRpc,
+  getProfileScanRpc,
+  importCurlAccountRpc,
+  inspectCurlRpc,
+  listBrowsersRpc,
+  scanBrowserProfileRpc,
+  type AccountSummary,
+  type BrowserId,
+  type CurlInspectResult,
+  type HostPlatform,
+} from "../shared/contracts";
+import { defaultAccountLabel } from "../shared/email";
+import { ActionButton, CalloutBanner, StatusBadge, fontSizes } from "./ui-helpers";
+
+interface ConnectionWizardProps {
+  theme: PluginTheme;
+  compact: boolean;
+  platform: HostPlatform;
+  agyAvailable: boolean;
+  onConnected: () => void;
+  onClose: () => void;
+}
+
+export function ConnectionWizard({
+  theme,
+  compact,
+  platform,
+  agyAvailable,
+  onConnected,
+  onClose,
+}: ConnectionWizardProps) {
+  const colors = theme.colors;
+  const sizes = fontSizes(theme);
+  const toast = useToast();
+  const queryClient = useQueryClient();
+
+  const [mode, setMode] = useState<"browser" | "curl">(platform === "win32" ? "curl" : "browser");
+  const [selectedBrowserId, setSelectedBrowserId] = useState<BrowserId | "">("");
+  const [selectedProfileDir, setSelectedProfileDir] = useState("");
+  const [selectedSlots, setSelectedSlots] = useState<Record<string, { selected: boolean; label: string }>>({});
+
+  const [curlInput, setCurlInput] = useState("");
+  const [curlInspect, setCurlInspect] = useState<CurlInspectResult | null>(null);
+  const [curlChosenSlot, setCurlChosenSlot] = useState("");
+  const [curlLabel, setCurlLabel] = useState("");
+  const [pendingAgyAccounts, setPendingAgyAccounts] = useState<AccountSummary[]>([]);
+  const [agyUrls, setAgyUrls] = useState<Record<string, string>>({});
+  const [agyCodes, setAgyCodes] = useState<Record<string, string>>({});
+  const [agyLinkedIds, setAgyLinkedIds] = useState<Record<string, boolean>>({});
+  const [errorText, setErrorText] = useState("");
+
+  const listBrowsers = useRpc(listBrowsersRpc);
+  const startProfileScan = useRpc(scanBrowserProfileRpc);
+  const getProfileScan = useRpc(getProfileScanRpc);
+  const connectBrowser = useRpc(connectBrowserAccountsRpc);
+  const inspectCurl = useRpc(inspectCurlRpc);
+  const importCurl = useRpc(importCurlAccountRpc);
+  const startAgyLogin = useRpc(agyStartLoginRpc);
+  const completeAgyLogin = useRpc(agyCompleteLoginRpc);
+  const cancelAgyLogin = useRpc(agyCancelLoginRpc);
+
+  const browsersQuery = useQuery({
+    queryKey: ["antigravitly", "browsers"],
+    queryFn: () => listBrowsers({}),
+    retry: false,
+  });
+
+  const browsers = browsersQuery.data?.browsers ?? [];
+  const activeBrowser = browsers.find((b) => b.id === selectedBrowserId) ?? null;
+  const activeProfile =
+    activeBrowser?.profiles.find((p) => p.profileDir === selectedProfileDir) ?? null;
+
+  useEffect(() => {
+    if (!selectedBrowserId && browsers.length > 0) {
+      const preferred = browsers.find((b) => b.autoExtractSupported) ?? browsers[0];
+      setSelectedBrowserId(preferred.id);
+      if (preferred.profiles.length === 1) {
+        setSelectedProfileDir(preferred.profiles[0].profileDir);
+      }
+    }
+  }, [browsers, selectedBrowserId]);
+
+  const scanQuery = useQuery({
+    queryKey: ["antigravitly", "profile-scan", activeBrowser?.id, activeProfile?.profileDir],
+    queryFn: () =>
+      getProfileScan({
+        browser: activeBrowser!.id,
+        profileDir: activeProfile!.profileDir,
+      }),
+    enabled: mode === "browser" && Boolean(activeBrowser && activeProfile),
+    refetchInterval: (query) => (query.state.data?.status === "running" ? 1000 : false),
+    retry: false,
+  });
+
+  const scanMutation = useMutation({
+    mutationFn: (input: { browser: BrowserId; profileDir: string }) => startProfileScan(input),
+    onSuccess: (_data, variables) => {
+      setErrorText("");
+      setSelectedSlots({});
+      void queryClient.invalidateQueries({
+        queryKey: ["antigravitly", "profile-scan", variables.browser, variables.profileDir],
+      });
+    },
+    onError: (err) => setErrorText(err instanceof Error ? err.message : "Scan failed."),
+  });
+
+  const connectMutation = useMutation({
+    mutationFn: async () => {
+      if (!activeBrowser || !activeProfile || scanQuery.data?.status !== "ready") {
+        throw new Error("Scan a browser profile and choose at least one Google account first.");
+      }
+      const chosen = scanQuery.data.accounts.filter((acc) => selectedSlots[acc.slot]?.selected);
+      if (chosen.length === 0) {
+        throw new Error("Select at least one signed-in Google account to connect.");
+      }
+      return connectBrowser({
+        browser: activeBrowser.id,
+        browserName: activeBrowser.name,
+        profileDir: activeProfile.profileDir,
+        profileName: activeProfile.profileName,
+        selections: chosen.map((acc) => ({
+          email: acc.email,
+          slot: acc.slot,
+          label: selectedSlots[acc.slot]?.label.trim() || defaultAccountLabel(acc.email),
+        })),
+      });
+    },
+    onSuccess: (res) => {
+      toast.show(
+        `Connected ${res.accounts.length} Google ${res.accounts.length === 1 ? "account" : "accounts"} to Gemini Web.`,
+        { variant: "success" },
+      );
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      const needAgy = agyAvailable
+        ? res.accounts.filter((acc) => !acc.antigravity?.connected)
+        : [];
+      if (needAgy.length > 0) {
+        setPendingAgyAccounts(needAgy);
+        setErrorText("");
+      } else {
+        onConnected();
+      }
+    },
+    onError: (err) => setErrorText(err instanceof Error ? err.message : "Connection failed."),
+  });
+
+  const inspectCurlMutation = useMutation({
+    mutationFn: () => inspectCurl({ rawInput: curlInput.trim() }),
+    onSuccess: (res) => {
+      setErrorText("");
+      setCurlInspect(res);
+      const preferred =
+        (res.detectedSlot && res.accounts.find((a) => a.slot === res.detectedSlot)) ||
+        (res.accounts.length === 1 ? res.accounts[0] : null);
+      if (preferred) {
+        setCurlChosenSlot(preferred.slot);
+        setCurlLabel(defaultAccountLabel(preferred.email));
+      } else {
+        setCurlChosenSlot("");
+        setCurlLabel("");
+      }
+    },
+    onError: (err) => {
+      setCurlInspect(null);
+      setErrorText(err instanceof Error ? err.message : "Could not inspect cookies.");
+    },
+  });
+
+  const importCurlMutation = useMutation({
+    mutationFn: async () => {
+      const target = curlInspect?.accounts.find((a) => a.slot === curlChosenSlot);
+      if (!target) {
+        throw new Error("Pick which signed-in Google account to connect.");
+      }
+      return importCurl({
+        rawInput: curlInput.trim(),
+        slot: target.slot,
+        email: target.email,
+        label: curlLabel.trim() || defaultAccountLabel(target.email),
+      });
+    },
+    onSuccess: (res) => {
+      toast.show(`Connected ${res.account.email} (slot u/${res.account.source.slot}).`, {
+        variant: "success",
+      });
+      setCurlInput("");
+      setCurlInspect(null);
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      if (agyAvailable && !res.account.antigravity?.connected) {
+        setPendingAgyAccounts([res.account]);
+        setErrorText("");
+      } else {
+        onConnected();
+      }
+    },
+    onError: (err) => setErrorText(err instanceof Error ? err.message : "Import failed."),
+  });
+
+  const agyStartMut = useMutation({
+    mutationFn: (accountId: string) => startAgyLogin({ accountId }),
+    onSuccess: (res, accountId) => {
+      setErrorText("");
+      if (res.alreadySignedInEmail) {
+        setAgyLinkedIds((prev) => ({ ...prev, [accountId]: true }));
+        void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      } else {
+        setAgyUrls((prev) => ({ ...prev, [accountId]: res.authUrl }));
+      }
+    },
+    onError: (err) => setErrorText(err instanceof Error ? err.message : "Antigravity login failed."),
+  });
+
+  const agyCompleteMut = useMutation({
+    mutationFn: ({ accountId, codeOrUrl }: { accountId: string; codeOrUrl: string }) =>
+      completeAgyLogin({ accountId, codeOrUrl }),
+    onSuccess: (res, vars) => {
+      setErrorText("");
+      setAgyLinkedIds((prev) => ({ ...prev, [vars.accountId]: true }));
+      setAgyUrls((prev) => {
+        const next = { ...prev };
+        delete next[vars.accountId];
+        return next;
+      });
+      toast.show(`Connected Antigravity for ${res.signedInEmail}.`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+    },
+    onError: (err) => setErrorText(err instanceof Error ? err.message : "Could not complete Antigravity login."),
+  });
+
+  const discoveredAccounts =
+    scanQuery.data?.status === "ready" ? scanQuery.data.accounts : [];
+  const isScanning = scanMutation.isPending || scanQuery.data?.status === "running";
+  const selectedCount = discoveredAccounts.filter((acc) => selectedSlots[acc.slot]?.selected).length;
+
+  function toggleSlot(slot: string, email: string) {
+    setSelectedSlots((prev) => {
+      const current = prev[slot];
+      const nextSelected = !current?.selected;
+      return {
+        ...prev,
+        [slot]: {
+          selected: nextSelected,
+          label: current?.label ?? defaultAccountLabel(email),
+        },
+      };
+    });
+  }
+
+  function updateSlotLabel(slot: string, label: string) {
+    setSelectedSlots((prev) => ({
+      ...prev,
+      [slot]: {
+        selected: prev[slot]?.selected ?? true,
+        label,
+      },
+    }));
+  }
+
+  return (
+    <View
+      style={{
+        padding: compact ? 14 : 16,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        gap: 14,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <View style={{ gap: 2, flexShrink: 1 }}>
+          <Text style={{ color: colors.foreground, fontSize: sizes.lg, fontWeight: "700" }}>
+            Connect a Google Account (Antigravity + Gemini Web)
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+            Add a Google account once to connect Gemini Web and pair its isolated Antigravity CLI
+            account.
+          </Text>
+        </View>
+        <ActionButton label="Close" icon="X" onPress={onClose} theme={theme} />
+      </View>
+
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <ActionButton
+          label="Browser Discovery"
+          icon="Globe"
+          variant={mode === "browser" ? "primary" : "secondary"}
+          onPress={() => {
+            setMode("browser");
+            setErrorText("");
+          }}
+          theme={theme}
+        />
+        <ActionButton
+          label="Import via Copy as cURL"
+          icon="KeyRound"
+          variant={mode === "curl" ? "primary" : "secondary"}
+          onPress={() => {
+            setMode("curl");
+            setErrorText("");
+          }}
+          theme={theme}
+        />
+      </View>
+
+      {errorText ? <CalloutBanner message={errorText} tone="danger" theme={theme} /> : null}
+
+      {pendingAgyAccounts.length > 0 ? (
+        <View style={{ gap: 12 }}>
+          <CalloutBanner
+            title="Pair Antigravity (agy) for Your Added Account(s)"
+            message="Gemini Web is connected. Authorize Antigravity CLI for the same Google account(s) below so both Antigravity and Gemini Web quotas appear together, or click Finish to pair later."
+            tone="accent"
+            theme={theme}
+          />
+          {pendingAgyAccounts.map((acc) => {
+            const linked = Boolean(agyLinkedIds[acc.id]);
+            const authUrl = agyUrls[acc.id];
+            const code = agyCodes[acc.id] ?? "";
+            return (
+              <View
+                key={acc.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: linked ? colors.statusSuccess : colors.border,
+                  backgroundColor: colors.surface0,
+                  gap: 8,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: colors.foreground, fontSize: sizes.base, fontWeight: "600" }}>
+                    {acc.label} ({acc.email})
+                  </Text>
+                  <StatusBadge
+                    label={linked ? "Antigravity Connected" : "Ready to Authorize"}
+                    tone={linked ? "success" : "accent"}
+                    theme={theme}
+                  />
+                </View>
+
+                {!linked && !authUrl ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    <ActionButton
+                      label={agyStartMut.isPending ? "Preparing..." : "Authorize Antigravity"}
+                      icon="KeyRound"
+                      variant="primary"
+                      disabled={agyStartMut.isPending}
+                      onPress={() => agyStartMut.mutate(acc.id)}
+                      theme={theme}
+                    />
+                  </View>
+                ) : null}
+
+                {!linked && authUrl ? (
+                  <View style={{ gap: 8 }}>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                      Open Google Sign-In, pick {acc.email}, then paste the callback URL or code:
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <ActionButton
+                        label="Open Google Sign-In"
+                        icon="ExternalLink"
+                        variant="primary"
+                        onPress={() => {
+                          void openExternalUrl(authUrl);
+                        }}
+                        theme={theme}
+                      />
+                      <ActionButton
+                        label="Copy URL"
+                        icon="Copy"
+                        onPress={() => {
+                          void copyText(authUrl);
+                        }}
+                        theme={theme}
+                      />
+                    </View>
+                    <TextInput
+                      accessibilityLabel={`Antigravity code for ${acc.email}`}
+                      value={code}
+                      onChangeText={(text) => setAgyCodes((prev) => ({ ...prev, [acc.id]: text }))}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder="Paste authorization code or callback URL"
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        color: colors.foreground,
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: sizes.code,
+                      }}
+                    />
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <ActionButton
+                        label={agyCompleteMut.isPending ? "Completing..." : "Complete Sign-In"}
+                        icon="Check"
+                        variant="primary"
+                        disabled={!code.trim() || agyCompleteMut.isPending}
+                        onPress={() =>
+                          agyCompleteMut.mutate({ accountId: acc.id, codeOrUrl: code.trim() })
+                        }
+                        theme={theme}
+                      />
+                      <ActionButton
+                        label="Cancel"
+                        onPress={() => {
+                          void cancelAgyLogin({ accountId: acc.id });
+                          setAgyUrls((prev) => {
+                            const next = { ...prev };
+                            delete next[acc.id];
+                            return next;
+                          });
+                        }}
+                        theme={theme}
+                      />
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <ActionButton
+              label="Finish"
+              icon="Check"
+              variant="primary"
+              onPress={() => {
+                setPendingAgyAccounts([]);
+                onConnected();
+              }}
+              theme={theme}
+            />
+          </View>
+        </View>
+      ) : mode === "browser" ? (
+        <View style={{ gap: 12 }}>
+          {platform === "win32" ? (
+            <CalloutBanner
+              title="Windows App-Bound Encryption Detected"
+              message="Chromium v127+ on Windows blocks direct cookie database decryption. You can view your profiles below, or switch to Import via Copy as cURL for a reliable connection."
+              tone="warning"
+              theme={theme}
+            >
+              <View style={{ flexDirection: "row", marginTop: 4 }}>
+                <ActionButton
+                  label="Switch to Copy as cURL"
+                  icon="KeyRound"
+                  variant="primary"
+                  onPress={() => setMode("curl")}
+                  theme={theme}
+                />
+              </View>
+            </CalloutBanner>
+          ) : null}
+
+          {browsersQuery.isPending ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+              Scanning Chromium browsers and Local State profiles on the Paseo daemon host...
+            </Text>
+          ) : null}
+
+          {browsersQuery.isError ? (
+            <CalloutBanner
+              message="Could not enumerate local browsers on the Paseo host. Use Import via Copy as cURL instead."
+              tone="warning"
+              theme={theme}
+            />
+          ) : null}
+
+          {browsersQuery.isSuccess && browsers.length === 0 ? (
+            <CalloutBanner
+              title="No Chromium Profiles Found"
+              message="No Chrome, Brave, Arc, Edge, Chromium, or Vivaldi profiles were detected on the Paseo daemon host. Use Import via Copy as cURL instead."
+              tone="warning"
+              theme={theme}
+            />
+          ) : null}
+
+          {browsers.length > 0 ? (
+            <>
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                Step 1 — Select Browser and Profile
+              </Text>
+
+              <SettingsSelect
+                label="Browser"
+                hint="Installed Chromium browsers detected on the daemon host."
+                value={selectedBrowserId}
+                options={browsers.map((b) => ({
+                  value: b.id,
+                  label: b.autoExtractSupported
+                    ? `${b.name} (${b.profiles.length} ${b.profiles.length === 1 ? "profile" : "profiles"})`
+                    : `${b.name} (cURL import required)`,
+                }))}
+                onValueChange={(nextId) => {
+                  const id = nextId as BrowserId;
+                  setSelectedBrowserId(id);
+                  const found = browsers.find((b) => b.id === id);
+                  setSelectedProfileDir(found?.profiles.length === 1 ? found.profiles[0].profileDir : "");
+                  setSelectedSlots({});
+                  setErrorText("");
+                }}
+              />
+
+              {activeBrowser ? (
+                <SettingsSelect
+                  label="Profile"
+                  hint="Friendly names are read directly from Chromium's Local State file."
+                  value={selectedProfileDir}
+                  options={[
+                    { value: "", label: "Choose a browser profile..." },
+                    ...activeBrowser.profiles.map((p) => ({
+                      value: p.profileDir,
+                      label: p.hintEmail ? `${p.displayLabel} · ${p.hintEmail}` : p.displayLabel,
+                    })),
+                  ]}
+                  onValueChange={(profileDir) => {
+                    setSelectedProfileDir(profileDir);
+                    setSelectedSlots({});
+                    setErrorText("");
+                  }}
+                />
+              ) : null}
+
+              {activeProfile && !activeProfile.autoExtractSupported ? (
+                <CalloutBanner
+                  title="Automatic Extraction Unavailable"
+                  message={
+                    activeProfile.autoExtractReason ??
+                    "This browser cannot be decrypted automatically. Use Import via Copy as cURL."
+                  }
+                  tone="warning"
+                  theme={theme}
+                >
+                  <View style={{ flexDirection: "row", marginTop: 4 }}>
+                    <ActionButton
+                      label="Use Import via Copy as cURL"
+                      icon="KeyRound"
+                      variant="primary"
+                      onPress={() => setMode("curl")}
+                      theme={theme}
+                    />
+                  </View>
+                </CalloutBanner>
+              ) : null}
+
+              {activeProfile && activeProfile.autoExtractSupported ? (
+                <View style={{ gap: 10 }}>
+                  <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                    Step 2 — Probe Signed-In Google Accounts
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 19 }}>
+                    Probes active Google authuser slots (u/0, u/1, u/2, ...) inside{" "}
+                    {activeProfile.displayLabel}. On macOS, Keychain may prompt once for browser
+                    Safe Storage access.
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    <ActionButton
+                      label={isScanning ? "Scanning Profile..." : "Scan Signed-In Accounts"}
+                      icon="Search"
+                      variant="primary"
+                      disabled={isScanning}
+                      onPress={() =>
+                        scanMutation.mutate({
+                          browser: activeBrowser!.id,
+                          profileDir: activeProfile.profileDir,
+                        })
+                      }
+                      theme={theme}
+                    />
+                  </View>
+
+                  {scanQuery.data?.status === "error" ? (
+                    <CalloutBanner
+                      title="Could Not Scan Profile"
+                      message={scanQuery.data.message}
+                      tone="danger"
+                      theme={theme}
+                    >
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+                        <ActionButton
+                          label="Retry Scan"
+                          icon="RefreshCw"
+                          onPress={() =>
+                            scanMutation.mutate({
+                              browser: activeBrowser!.id,
+                              profileDir: activeProfile.profileDir,
+                            })
+                          }
+                          theme={theme}
+                        />
+                        <ActionButton
+                          label="Import via Copy as cURL Instead"
+                          icon="KeyRound"
+                          onPress={() => setMode("curl")}
+                          theme={theme}
+                        />
+                      </View>
+                    </CalloutBanner>
+                  ) : null}
+
+                  {discoveredAccounts.length > 0 ? (
+                    <View style={{ gap: 10 }}>
+                      <Text
+                        style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}
+                      >
+                        Step 3 — Pick Account(s) to Connect ({discoveredAccounts.length} found)
+                      </Text>
+                      {discoveredAccounts.map((acc) => {
+                        const row = selectedSlots[acc.slot];
+                        const isChecked = Boolean(row?.selected);
+                        return (
+                          <View
+                            key={`${acc.slot}:${acc.canonicalEmail}`}
+                            style={{
+                              padding: 12,
+                              borderRadius: 10,
+                              borderWidth: 1,
+                              borderColor: isChecked ? colors.accent : colors.border,
+                              backgroundColor: colors.surface0,
+                              gap: 8,
+                            }}
+                          >
+                            <Pressable
+                              accessibilityRole="checkbox"
+                              accessibilityState={{ checked: isChecked }}
+                              onPress={() => toggleSlot(acc.slot, acc.email)}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                flexWrap: "wrap",
+                                gap: 8,
+                              }}
+                            >
+                              <View style={{ gap: 2, flexShrink: 1 }}>
+                                <Text
+                                  style={{
+                                    color: colors.foreground,
+                                    fontSize: sizes.base,
+                                    fontWeight: "600",
+                                  }}
+                                >
+                                  {isChecked ? "[x] " : "[ ] "}
+                                  {acc.email}
+                                </Text>
+                                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                                  Google authuser slot u/{acc.slot}
+                                </Text>
+                              </View>
+                              {acc.alreadyConnectedAccountId ? (
+                                <StatusBadge
+                                  label="Already connected (will refresh)"
+                                  tone="accent"
+                                  theme={theme}
+                                />
+                              ) : null}
+                            </Pressable>
+
+                            {isChecked ? (
+                              <View style={{ gap: 4 }}>
+                                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                                  Display Name
+                                </Text>
+                                <TextInput
+                                  accessibilityLabel={`Display name for ${acc.email}`}
+                                  value={row?.label ?? defaultAccountLabel(acc.email)}
+                                  onChangeText={(text) => updateSlotLabel(acc.slot, text)}
+                                  placeholder="e.g. Personal or Work"
+                                  placeholderTextColor={colors.foregroundMuted}
+                                  style={{
+                                    color: colors.foreground,
+                                    backgroundColor: colors.surface1,
+                                    borderColor: colors.border,
+                                    borderWidth: 1,
+                                    borderRadius: 8,
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 8,
+                                    fontSize: sizes.sm,
+                                  }}
+                                />
+                              </View>
+                            ) : null}
+                          </View>
+                        );
+                      })}
+
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                        <ActionButton
+                          label={
+                            connectMutation.isPending
+                              ? "Connecting..."
+                              : `Connect ${selectedCount} Selected ${selectedCount === 1 ? "Account" : "Accounts"}`
+                          }
+                          icon="Check"
+                          variant="primary"
+                          disabled={selectedCount === 0 || connectMutation.isPending}
+                          onPress={() => connectMutation.mutate()}
+                          theme={theme}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+            </>
+          ) : null}
+        </View>
+      ) : (
+        <View style={{ gap: 12 }}>
+          <CalloutBanner
+            title="3-Step Import via Copy as cURL"
+            message={
+              "1. Open https://gemini.google.com in any browser and switch to your desired Google account.\n" +
+              "2. Open DevTools (F12 or Cmd+Opt+I) -> Network tab -> reload -> right-click the 'app' document request -> Copy as cURL (bash, cmd, PowerShell, or raw Cookie header).\n" +
+              "3. Paste the text below and click Inspect Cookies to choose the exact Google account slot."
+            }
+            tone="neutral"
+            theme={theme}
+          />
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "600" }}>
+              Paste Copy as cURL or Cookie Header
+            </Text>
+            <TextInput
+              accessibilityLabel="Paste Copy as cURL or Cookie header"
+              value={curlInput}
+              onChangeText={(text) => {
+                setCurlInput(text);
+                setCurlInspect(null);
+              }}
+              multiline
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="curl 'https://gemini.google.com/u/1/app' -H 'cookie: __Secure-1PSID=...; SAPISID=...'"
+              placeholderTextColor={colors.foregroundMuted}
+              style={{
+                color: colors.foreground,
+                backgroundColor: colors.surface0,
+                borderColor: colors.border,
+                borderWidth: 1,
+                borderRadius: 8,
+                padding: 10,
+                minHeight: 110,
+                fontSize: sizes.code,
+                textAlignVertical: "top",
+              }}
+            />
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <ActionButton
+              label={inspectCurlMutation.isPending ? "Inspecting Cookies..." : "Inspect Cookies"}
+              icon="Search"
+              variant="primary"
+              disabled={!curlInput.trim() || inspectCurlMutation.isPending}
+              onPress={() => inspectCurlMutation.mutate()}
+              theme={theme}
+            />
+          </View>
+
+          {curlInspect ? (
+            <View style={{ gap: 10 }}>
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                Choose the Signed-In Account to Connect
+                {curlInspect.detectedSlot !== null
+                  ? ` (cURL referenced slot u/${curlInspect.detectedSlot})`
+                  : ""}
+              </Text>
+
+              {curlInspect.accounts.map((acc) => {
+                const selected = curlChosenSlot === acc.slot;
+                return (
+                  <Pressable
+                    key={acc.slot}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      setCurlChosenSlot(acc.slot);
+                      setCurlLabel(defaultAccountLabel(acc.email));
+                    }}
+                    style={{
+                      padding: 12,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: selected ? colors.accent : colors.border,
+                      backgroundColor: colors.surface0,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ gap: 2 }}>
+                      <Text
+                        style={{
+                          color: colors.foreground,
+                          fontSize: sizes.base,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {selected ? "(*) " : "( ) "}
+                        {acc.email}
+                      </Text>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                        Slot u/{acc.slot}
+                        {curlInspect.detectedSlot === acc.slot ? " · Matched from cURL URL" : ""}
+                      </Text>
+                    </View>
+                    {acc.alreadyConnectedAccountId ? (
+                      <StatusBadge label="Updates existing" tone="accent" theme={theme} />
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+
+              {curlChosenSlot ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    Display Name
+                  </Text>
+                  <TextInput
+                    accessibilityLabel="Account display name"
+                    value={curlLabel}
+                    onChangeText={setCurlLabel}
+                    placeholder="e.g. Work or Personal"
+                    placeholderTextColor={colors.foregroundMuted}
+                    style={{
+                      color: colors.foreground,
+                      backgroundColor: colors.surface0,
+                      borderColor: colors.border,
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      fontSize: sizes.sm,
+                    }}
+                  />
+                </View>
+              ) : null}
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label={importCurlMutation.isPending ? "Connecting..." : "Connect Selected Account"}
+                  icon="Check"
+                  variant="primary"
+                  disabled={!curlChosenSlot || importCurlMutation.isPending}
+                  onPress={() => importCurlMutation.mutate()}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          ) : null}
+        </View>
+      )}
+    </View>
+  );
+}
