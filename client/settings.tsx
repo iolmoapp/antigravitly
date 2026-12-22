@@ -65,9 +65,11 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
 
   const health = envQuery.data?.health;
   const agyHealth = envQuery.data?.agyHealth;
+  const piHealth = envQuery.data?.piHealth;
   const settings = envQuery.data?.settings;
   const hostPlatform: HostPlatform = health?.platform ?? "darwin";
   const quotaDisplayMode: QuotaDisplayMode = settings?.quotaDisplayMode ?? "consumed";
+  const missingAnyCli = !agyHealth?.available || !piHealth?.available;
 
   useEffect(() => {
     if (settings && !binaryDirty) {
@@ -79,10 +81,11 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
     mutationFn: () => ensureDeps({}),
     onSuccess: (res) => {
       queryClient.setQueryData(["antigravitly", "env"], res);
-      if (res.agyHealth.available && res.health.available) {
-        toast.show("gem and agy are installed and ready.", { variant: "success" });
-      } else if (res.agyHealth.error) {
-        toast.show(res.agyHealth.error, { variant: "warning" });
+      if (res.agyHealth.available && res.piHealth.available && res.health.available) {
+        toast.show("gem, agy, and pi are installed and ready.", { variant: "success" });
+      } else {
+        const msg = res.agyHealth.error ?? res.piHealth.error;
+        if (msg) toast.show(msg, { variant: "warning" });
       }
     },
     onError: (err) => toast.error(cleanRpcError(err)),
@@ -125,11 +128,24 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: compact ? 18 : 24 }}>
-      {/* Step 1: Embedded gem Runtime & agy CLI Auto-Install Health */}
+      {/* Step 1: Embedded gem Runtime, agy & Pi CLI Auto-Install Health */}
       <SettingsSection
-        title="Runtime & CLI Health (gem + agy)"
+        title="Runtime & CLI Health (gem + agy + pi)"
         trailing={
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {piHealth ? (
+              <StatusBadge
+                label={
+                  piHealth.available
+                    ? `pi ${piHealth.version ?? "ready"}`
+                    : piHealth.installing
+                      ? "pi installing..."
+                      : "pi missing"
+                }
+                tone={piHealth.available ? "success" : piHealth.installing ? "accent" : "warning"}
+                theme={theme}
+              />
+            ) : null}
             {agyHealth ? (
               <StatusBadge
                 label={
@@ -157,7 +173,7 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
           <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
             {envQuery.isPending ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-                Checking embedded gem runtime and agy CLI on the Paseo daemon host...
+                Checking embedded gem runtime, agy, and Pi CLI on the Paseo daemon host...
               </Text>
             ) : null}
 
@@ -178,6 +194,12 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                       : " · No system sign-in"}
                   </Text>
                 ) : null}
+                {piHealth?.available ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    Pi CLI (pi {piHealth.version ?? ""}): {piHealth.resolvedPath}
+                    {" · Default Gemini harness engine"}
+                  </Text>
+                ) : null}
               </View>
             ) : null}
 
@@ -190,7 +212,23 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                 }
                 message={
                   agyHealth.error ??
-                  "Antigravitly automatically installs agy when missing. Click Install / Verify CLIs to install now."
+                  "Antigravitly automatically installs agy when missing. Click Auto-Install Missing CLIs to install now."
+                }
+                tone="warning"
+                theme={theme}
+              />
+            ) : null}
+
+            {piHealth && !piHealth.available ? (
+              <CalloutBanner
+                title={
+                  piHealth.installing
+                    ? "Installing Pi CLI (pi)..."
+                    : "Pi CLI (pi) Not Found"
+                }
+                message={
+                  piHealth.error ??
+                  "Antigravitly automatically installs Pi (default engine for the Gemini harness) when missing. Click Auto-Install Missing CLIs to install now."
                 }
                 tone="warning"
                 theme={theme}
@@ -202,12 +240,12 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                 label={
                   ensureDepsMutation.isPending
                     ? "Installing / Verifying..."
-                    : !agyHealth?.available
+                    : missingAnyCli
                       ? "Auto-Install Missing CLIs"
-                      : "Verify gem & agy"
+                      : "Verify gem, agy & pi"
                 }
                 icon="Download"
-                variant={!agyHealth?.available ? "primary" : "secondary"}
+                variant={missingAnyCli ? "primary" : "secondary"}
                 disabled={ensureDepsMutation.isPending}
                 onPress={() => ensureDepsMutation.mutate()}
                 theme={theme}

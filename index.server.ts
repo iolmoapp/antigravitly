@@ -49,6 +49,7 @@ import { AntigravitlyError } from "./server/errors";
 import { createGatewayManager } from "./server/gateway";
 import { checkGemHealth, ensureGemInstalled } from "./server/gem";
 import { createHarnessManager } from "./server/harnesses";
+import { checkPiHealth, ensurePiInstalled } from "./server/pi";
 import { createAntigravitlyProvider } from "./server/provider";
 import { createSettingsStore, resolvePluginDataRoot } from "./server/settings";
 import {
@@ -358,13 +359,20 @@ export default function contribute(server: PluginServerContext) {
       .catch(() => {});
   });
 
-  // Auto-install gem CLI (~/.local/bin/gem) and agy (if missing), recover expired browser
-  // accounts, and start the embedded Gem gateway automatically on plugin boot.
+  // Auto-install gem CLI (~/.local/bin/gem), agy, and Pi (default Gemini harness engine)
+  // if missing, recover expired browser accounts, and start the embedded Gem gateway on boot.
   void settingsStore
     .read()
     .then(async (settings) => {
       await ensureGemInstalled(dataRoot).catch(() => {});
       void antigravity.ensureInstalled().catch(() => {});
+      void ensurePiInstalled()
+        .then((pi) => {
+          if (pi.autoInstalled) {
+            return harnesses.resyncEnabledIfAuto();
+          }
+        })
+        .catch(() => {});
 
       let active = await accounts.getActiveAccountSessionPaths();
       if (!active) {
@@ -384,32 +392,39 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(envStatusRpc, async () => {
     const settings = await settingsStore.read();
-    const [health, agyHealth] = await Promise.all([
+    const [health, agyHealth, piHealth] = await Promise.all([
       checkGemHealth(dataRoot, settings.gemBinaryPath),
       antigravity.checkHealth(),
+      checkPiHealth(),
     ]);
-    return { health, agyHealth, settings };
+    return { health, agyHealth, piHealth, settings };
   });
 
-  server.handle(ensureDepsRpc, async () => {
+  server.handle(ensureDepsRpc, async (_input, { paseo }) => {
     const settings = await settingsStore.read();
-    const [health, agyHealth] = await Promise.all([
+    const [health, agyHealth, piHealth] = await Promise.all([
       checkGemHealth(dataRoot, settings.gemBinaryPath),
       antigravity.ensureInstalled(),
+      ensurePiInstalled(),
     ]);
-    return { health, agyHealth, settings };
+    if (piHealth.autoInstalled) {
+      await harnesses.resyncEnabledIfAuto().catch(() => {});
+      void paseo.providers.refresh({ providers: ["pi"] }).catch(() => {});
+    }
+    return { health, agyHealth, piHealth, settings };
   });
 
   server.handle(updateSettingsRpc, async (input) => {
     const settings = await settingsStore.update(input);
-    const [health, agyHealth] = await Promise.all([
+    const [health, agyHealth, piHealth] = await Promise.all([
       checkGemHealth(dataRoot, settings.gemBinaryPath),
       antigravity.checkHealth(),
+      checkPiHealth(),
     ]);
     if (input.piWireApi !== undefined) {
       await harnesses.resyncEnabledIfAuto().catch(() => {});
     }
-    return { health, agyHealth, settings };
+    return { health, agyHealth, piHealth, settings };
   });
 
   server.handle(listBrowsersRpc, async () => {

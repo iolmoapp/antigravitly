@@ -8,8 +8,8 @@ Isolated Google Antigravity logins run inside dedicated account directories unde
 
 ## Setup
 
-1. Enable Antigravitly in Paseo. On startup, the plugin automatically checks for and installs the standalone `gem` CLI from `https://github.com/iolmoapp/gem` (`~/.local/bin/gem` on macOS and Linux, `%USERPROFILE%\.local\bin\gem.cmd` on Windows) and Google's Antigravity CLI (`agy`) if either is missing.
-2. Open Settings > Plugins > Antigravitly and verify both `gem` and `agy` report Ready.
+1. Enable Antigravitly in Paseo. On startup, the plugin automatically checks for and installs the standalone `gem` CLI from `https://github.com/iolmoapp/gem` (`~/.local/bin/gem` on macOS and Linux, `%USERPROFILE%\.local\bin\gem.cmd` on Windows), Google's Antigravity CLI (`agy`), and Pi (`pi` from `https://pi.dev`, default engine for the Gemini harness) if any are missing.
+2. Open Settings > Plugins > Antigravitly and verify `gem`, `agy`, and `pi` all report Ready.
 3. Click Add Account to scan Chromium browser profiles for signed-in Google `authuser` slots (`u/0`, `u/1`, ...) or use Import via Copy as cURL on Windows Chrome v127+ App-Bound Encryption, locked keychains, Firefox, or Safari.
 4. Optional: connect isolated Antigravity logins per account and sync Codex, Pi, or OpenCode in the Agentic Workflow Harnesses section.
 
@@ -24,4 +24,4 @@ Minimum Paseo version: 0.22.2.
 - Registers single-account usage sources for Gemini Web (`antigravitly-gemini-web`) and isolated Antigravity logins, scoped strictly to the selected account and synchronized with Forkly's warm-cache countdown.
 - Runs an in-process local Gem gateway on loopback (`127.0.0.1`) and non-destructively merges or removes `gemini` provider entries in Codex (`config.toml` and `.env`), Pi (`models.json`), and OpenCode (`opencode.jsonc` / `opencode.json`) with timestamped backups.
 - Stores account metadata, cookies, isolated Antigravity tokens, gateway keys, and session transcripts privately under `$PASEO_HOME/plugin-data/antigravitly/` with owner-only `0700` directory and `0600` file permissions on POSIX. Raw cookies, tokens, and gateway keys are never logged.
-- Sends prompts, chat cleanup requests, and quota checks only to Google Gemini Web (`gemini.google.com`), Google Antigravity endpoints (`antigravity.google`), and the local loopback gateway. Automatically downloads `gem` from `github.com/iolmoapp/gem` and `agy` from `antigravity.google/cli` only when those binaries are absent.
+- Sends prompts, chat cleanup requests, and quota checks only to Google Gemini Web (`gemini.google.com`), Google Antigravity endpoints (`antigravity.google`), and the local loopback gateway. Automatically downloads `gem` from `github.com/iolmoapp/gem`, `agy` from `antigravity.google/cli`, and `pi` from `pi.dev` only when those binaries are absent.

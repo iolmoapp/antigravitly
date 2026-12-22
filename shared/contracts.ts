@@ -176,6 +176,16 @@ export const agyHealthSchema = z.object({
 });
 export type AgyHealth = z.output<typeof agyHealthSchema>;
 
+export const piHealthSchema = z.object({
+  available: z.boolean(),
+  version: z.string().nullable(),
+  resolvedPath: z.string().nullable(),
+  autoInstalled: z.boolean().optional(),
+  installing: z.boolean().optional(),
+  error: z.string().nullable(),
+});
+export type PiHealth = z.output<typeof piHealthSchema>;
+
 export const gemHealthSchema = z.object({
   available: z.boolean(),
   embedded: z.boolean(),
@@ -349,6 +359,7 @@ export const envStatusRpc = defineRpc({
   output: z.object({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
+    piHealth: piHealthSchema,
     settings: pluginSettingsSchema,
   }),
 });
@@ -359,6 +370,7 @@ export const ensureDepsRpc = defineRpc({
   output: z.object({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
+    piHealth: piHealthSchema,
     settings: pluginSettingsSchema,
   }),
 });
@@ -381,6 +393,7 @@ export const updateSettingsRpc = defineRpc({
   output: z.object({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
+    piHealth: piHealthSchema,
     settings: pluginSettingsSchema,
   }),
 });
