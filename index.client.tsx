@@ -1,11 +1,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { AccountSwitcherComposerItem } from "./client/composer";
+import { ANTIGRAVITLY_ICON } from "./client/icon";
 import { AntigravitlySettings } from "./client/settings";
 import {
   ANTIGRAVITLY_SCREEN_ID,
   AntigravitlyScreen,
   AntigravitlySidebarItem,
-  AntigravityLogoIcon,
 } from "./client/sidebar";
 
 export default function contribute(client: PluginClientContext) {
@@ -24,7 +24,7 @@ export default function contribute(client: PluginClientContext) {
   const removeSettings = client.addSettingsScreen({
     id: ANTIGRAVITLY_SCREEN_ID,
     title: "Antigravitly",
-    icon: AntigravityLogoIcon,
+    icon: ANTIGRAVITLY_ICON,
     Component: AntigravitlySettings,
   });
 
@@ -36,7 +36,7 @@ export default function contribute(client: PluginClientContext) {
   const removeCommand = client.addCommandCenterItem({
     id: "open-antigravitly-settings",
     title: "Antigravitly: Accounts, Quota & Harnesses",
-    icon: AntigravityLogoIcon,
+    icon: ANTIGRAVITLY_ICON,
     context: "global",
     keywords: [
       "antigravitly",

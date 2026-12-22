@@ -1,24 +1,13 @@
 import type {
-  PluginIconProps,
   PluginScreenProps,
   PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ProviderIcon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { View } from "react-native";
+import { ANTIGRAVITLY_ICON } from "./icon";
 import { AntigravitlySettings } from "./settings";
 
 export const ANTIGRAVITLY_SCREEN_ID = "antigravitly";
-
-/**
- * Renders Paseo's native Antigravity provider logo in the sidebar header, settings,
- * and Command Center, falling back cleanly to a Lucide icon on older app builds.
- */
-export function AntigravityLogoIcon({ size = 16, color }: PluginIconProps) {
-  if (typeof ProviderIcon === "function") {
-    return <ProviderIcon provider="antigravity" size={size} color={color} />;
-  }
-  return <Icon name="Sparkles" size={size} color={color} />;
-}
 
 export function AntigravitlySidebarItem({
   currentScreen,
@@ -26,7 +15,7 @@ export function AntigravitlySidebarItem({
 }: PluginSidebarItemProps) {
   return (
     <SidebarRow
-      icon={AntigravityLogoIcon}
+      icon={ANTIGRAVITLY_ICON}
       label="Antigravitly"
       active={currentScreen?.screenId === ANTIGRAVITLY_SCREEN_ID}
       onPress={() => openScreen({ screenId: ANTIGRAVITLY_SCREEN_ID })}
