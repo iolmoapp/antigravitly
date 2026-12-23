@@ -118,7 +118,7 @@ export function createAntigravitlyUsageSource(
   return {
     id: USAGE_SOURCE_ID,
     label: "Gemini",
-    icon: "assets/antigravitly.svg",
+    icon: "assets/gemini.svg",
     providers: [PROVIDER_ID],
     locatorEnvKeys: ["ANTIGRAVITLY_ACCOUNT_ID", "ANTIGRAVITLY_AGENT_ID"],
     input: usageLocatorSchema,

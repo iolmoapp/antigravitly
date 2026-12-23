@@ -558,13 +558,14 @@ export function createAntigravitlyProvider(
     id: PROVIDER_ID,
     label: "Gemini",
     description: "Gemini sessions powered by your signed-in Google accounts",
-    icon: "assets/antigravitly.svg",
+    icon: "assets/gemini.svg",
     // Declaring command enables Paseo's session usage popover (usageSession requires a resolved launch).
     command: resolveGemCommandSync(),
     async getCatalogCacheKey() {
       const models = await listCatalogModels();
       return JSON.stringify({
         label: "Gemini",
+        icon: "assets/gemini.svg",
         models: models.map(({ id, label }) => [id, label]),
         modes: ANTIGRAVITLY_MODES.map(({ id, label }) => [id, label]),
         thinking: THINKING_OPTIONS.map(({ id, label }) => [id, label]),
