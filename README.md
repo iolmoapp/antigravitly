@@ -5,14 +5,14 @@
 <h1 align="center">Antigravitly</h1>
 
 <p align="center">
-  Multi-account Google Antigravity &amp; Gemini Web harness for <a href="https://paseo.sh">Paseo</a> — powered by <a href="https://github.com/iolmoapp/gem">Gem</a>, with native local tools, live per-account quotas, automatic <code>gem</code>, <code>agy</code> &amp; <code>pi</code> setup, zero-clutter chat cleanup, and local gateway sync for Codex, Pi, and OpenCode.
+  Multi-account Google Antigravity &amp; Gemini Web harness for <a href="https://paseo.sh">Paseo</a> — powered by <a href="https://github.com/iolmoapp/gem">Gem</a>, with native local tools, live per-account quotas, explicit opt-in <code>gem</code>, <code>agy</code> &amp; <code>pi</code> CLI setup, zero-clutter chat cleanup, and local gateway sync for Codex, Pi, and OpenCode.
 </p>
 
 ![Antigravitly Hero](assets/hero.png)
 
 ## Features
 
-- **Zero-Setup Auto-Install (`gem`, `agy` & `pi`):** Automatically installs the standalone MIT [`gem`](https://github.com/iolmoapp/gem) CLI (`~/.local/bin/gem` on macOS/Linux, `%USERPROFILE%\.local\bin\gem.cmd` on Windows) from GitHub, Google's official Antigravity CLI (`agy`), and **Pi** (`@earendil-works/pi-coding-agent` via `pi.dev`) on startup if any are missing.
+- **Guided Opt-In CLI Setup (`gem`, `agy` & `pi`):** Startup and health checks are strictly read-only. The embedded Gem runtime powers Gemini Web out of the box; if optional CLIs (`gem`, Google's `agy`, or `pi`) are missing, Antigravitly displays each missing tool and its exact installer source URL in Settings and waits for explicit approval before installing anything (declining leaves them uninstalled).
 - **Native `Gemini` Agent Harness (`antigravitly`):** Registers a first-class **Gemini** provider in Paseo with dynamically hydrated models, Google's 4 thinking levels (`Low`, `Medium`, `High`, `Extra`), local filesystem & shell tools (`read_file`, `edit_file`, `write_file`, `list_dir`, `search_files`, `run_command`), permission modes (`Chat only`, `Ask before edits`, `Full access`), MCP server support (compatible with **MCPsly**), skill loading (compatible with **SKILLsly**), and native session persistence (compatible with **Forkly**).
 - **Per-Session Composer Account Switcher:** Switch Google accounts inline inside Paseo's composer across **Antigravity**, **Gemini**, **Codex**, **OpenCode**, and **Pi** (when using Gemini Web models), complete with a star default toggle and one-click login/cookie refresh right beside each account.
 - **Bulletproof Multi-Account Isolation & Persistence:** Scans Chromium browsers (Chrome, Chrome Canary, Brave, Arc, Edge, Chromium, Vivaldi, Opera, Comet), probes every signed-in `authuser` slot (`u/0`, `u/1`, ...) with strict fallback rejection, rotates cookies every 12 minutes, silently recovers rotated cookies from Chrome's live SQLite WAL in ~39 ms, and uses `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so isolated Antigravity accounts never trigger macOS Keychain popups. Includes a 3-step Copy as cURL import for Windows Chrome v127+ App-Bound Encryption, Firefox, Safari, or locked keychains.

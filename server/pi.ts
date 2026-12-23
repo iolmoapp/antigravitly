@@ -176,8 +176,8 @@ export async function checkPiHealth(): Promise<PiHealth> {
       autoInstalled: false,
       installing: Boolean(piInstallInFlight),
       error: piInstallInFlight
-        ? "Installing Pi coding agent (pi) automatically..."
-        : "Pi coding agent (pi) is not installed yet.",
+        ? "Installing Pi coding agent (pi) after user approval..."
+        : "Pi coding agent (pi) is not installed. Approve installation in Antigravitly Settings to install it.",
     };
   }
 
@@ -198,9 +198,8 @@ export async function checkPiHealth(): Promise<PiHealth> {
 }
 
 /**
- * Auto-installs Pi (`@earendil-works/pi-coding-agent` via pi.dev/install.sh or install.ps1,
- * falling back to npm global install) when missing on the daemon host so the default Gemini
- * custom harness engine is ready out of the box.
+ * Installs Pi (`@earendil-works/pi-coding-agent` via pi.dev/install.sh or install.ps1,
+ * falling back to npm global install) ONLY when explicitly approved by the user.
  */
 export async function ensurePiInstalled(): Promise<PiHealth> {
   const existing = await resolvePiBinary();

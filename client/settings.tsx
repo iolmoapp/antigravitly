@@ -9,16 +9,18 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import {
   EFFORT_OPTIONS,
   clearSessionHistoryRpc,
   ensureDepsRpc,
   envStatusRpc,
+  getInstallableCliCatalog,
   listAccountsRpc,
   updateSettingsRpc,
   type EffortOption,
   type HostPlatform,
+  type InstallableToolId,
   type QuotaDisplayMode,
 } from "../shared/contracts";
 import { AccountCard } from "./account-card";
@@ -43,6 +45,15 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const [binaryDirty, setBinaryDirty] = useState(false);
   const [showWizard, setShowWizard] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [installPromptDeclined, setInstallPromptDeclined] = useState(false);
+  const [confirmInstallStep, setConfirmInstallStep] = useState(false);
+  const [selectedInstallTools, setSelectedInstallTools] = useState<
+    Record<InstallableToolId, boolean>
+  >({
+    gem: true,
+    agy: true,
+    pi: true,
+  });
 
   const fetchEnv = useRpc(envStatusRpc);
   const ensureDeps = useRpc(ensureDepsRpc);
@@ -69,7 +80,13 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const settings = envQuery.data?.settings;
   const hostPlatform: HostPlatform = health?.platform ?? "darwin";
   const quotaDisplayMode: QuotaDisplayMode = settings?.quotaDisplayMode ?? "consumed";
-  const missingAnyCli = !agyHealth?.available || !piHealth?.available;
+  const cliCatalog = getInstallableCliCatalog(hostPlatform);
+  const missingTools: InstallableToolId[] = [
+    ...(health && health.cliInstalled === false ? (["gem"] as const) : []),
+    ...(agyHealth && !agyHealth.available ? (["agy"] as const) : []),
+    ...(piHealth && !piHealth.available ? (["pi"] as const) : []),
+  ];
+  const approvedToolsToInstall = missingTools.filter((tool) => selectedInstallTools[tool]);
 
   useEffect(() => {
     if (settings && !binaryDirty) {
@@ -78,14 +95,24 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   }, [settings, binaryDirty]);
 
   const ensureDepsMutation = useMutation({
-    mutationFn: () => ensureDeps({}),
-    onSuccess: (res) => {
+    mutationFn: (tools: InstallableToolId[]) => ensureDeps({ approved: true, tools }),
+    onSuccess: (res, tools) => {
+      setConfirmInstallStep(false);
       queryClient.setQueryData(["antigravitly", "env"], res);
-      if (res.agyHealth.available && res.piHealth.available && res.health.available) {
-        toast.show("gem, agy, and pi are installed and ready.", { variant: "success" });
+      const installedNames = tools.filter((tool) => {
+        if (tool === "gem") return Boolean(res.health.cliInstalled);
+        if (tool === "agy") return res.agyHealth.available;
+        return res.piHealth.available;
+      });
+      if (installedNames.length === tools.length) {
+        toast.show(`Installed ${installedNames.join(", ")}.`, { variant: "success" });
       } else {
-        const msg = res.agyHealth.error ?? res.piHealth.error;
-        if (msg) toast.show(msg, { variant: "warning" });
+        const msg =
+          (tools.includes("agy") && !res.agyHealth.available ? res.agyHealth.error : null) ??
+          (tools.includes("pi") && !res.piHealth.available ? res.piHealth.error : null) ??
+          (tools.includes("gem") && !res.health.cliInstalled ? res.health.error : null) ??
+          "Some selected CLI tools did not finish installing.";
+        toast.show(msg, { variant: "warning" });
       }
     },
     onError: (err) => toast.error(cleanRpcError(err)),
@@ -161,7 +188,11 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
             ) : null}
             {health ? (
               <StatusBadge
-                label={health.version ?? "gem ready"}
+                label={
+                  health.cliInstalled
+                    ? (health.version ?? "gem ready")
+                    : "gem embedded (CLI optional)"
+                }
                 tone={health.available ? "success" : "danger"}
                 theme={theme}
               />
@@ -183,8 +214,9 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                   Embedded Gem Runtime Ready ({health.version ?? "native"})
                 </Text>
                 <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-                  CLI launcher: {health.resolvedPath} ({health.source}) · Host OS:{" "}
-                  {health.platform} · Auto-installed with zero external dependencies
+                  {health.cliInstalled && health.resolvedPath
+                    ? `Optional gem CLI: ${health.resolvedPath} (${health.source}) · Host OS: ${health.platform}`
+                    : `Optional gem CLI: not installed (embedded runtime handles Gemini Web in-process) · Host OS: ${health.platform}`}
                 </Text>
                 {agyHealth?.available ? (
                   <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
@@ -197,59 +229,180 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                 {piHealth?.available ? (
                   <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
                     Pi CLI (pi {piHealth.version ?? ""}): {piHealth.resolvedPath}
-                    {" · Default Gemini harness engine"}
+                    {" · Optional Gemini harness engine"}
                   </Text>
                 ) : null}
               </View>
             ) : null}
 
-            {agyHealth && !agyHealth.available ? (
+            {missingTools.length > 0 && !installPromptDeclined ? (
               <CalloutBanner
-                title={
-                  agyHealth.installing
-                    ? "Installing Antigravity CLI (agy)..."
-                    : "Antigravity CLI (agy) Not Found"
-                }
-                message={
-                  agyHealth.error ??
-                  "Antigravitly automatically installs agy when missing. Click Auto-Install Missing CLIs to install now."
-                }
+                title="Optional CLI Tools Missing — Approval Required"
+                message="Antigravitly does not download or run installers automatically on startup or health checks. Choose which missing tools you want to install from the sources below, or decline to leave them uninstalled."
                 tone="warning"
                 theme={theme}
-              />
+              >
+                <View style={{ gap: 8, marginTop: 4 }}>
+                  {missingTools.map((toolId) => {
+                    const desc = cliCatalog[toolId];
+                    const checked = Boolean(selectedInstallTools[toolId]);
+                    return (
+                      <Pressable
+                        key={toolId}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked }}
+                        disabled={ensureDepsMutation.isPending}
+                        onPress={() => {
+                          setConfirmInstallStep(false);
+                          setSelectedInstallTools((prev) => ({
+                            ...prev,
+                            [toolId]: !prev[toolId],
+                          }));
+                        }}
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: checked ? colors.accent : colors.border,
+                          backgroundColor: colors.surface0,
+                          gap: 3,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: colors.foreground,
+                            fontSize: sizes.sm,
+                            fontWeight: "700",
+                          }}
+                        >
+                          {checked ? "[x] " : "[ ] "}
+                          {desc.name}
+                        </Text>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                          {desc.purpose}
+                        </Text>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: sizes.code }}>
+                          Source: {desc.sourceUrl}
+                        </Text>
+                        {desc.fallbackSource ? (
+                          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.code }}>
+                            Fallback: {desc.fallbackSource}
+                          </Text>
+                        ) : null}
+                        <Text style={{ color: colors.foregroundMuted, fontSize: sizes.code }}>
+                          Install target: {desc.targetPathHint}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+
+                  {confirmInstallStep && approvedToolsToInstall.length > 0 ? (
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: colors.accent,
+                        backgroundColor: colors.surface1,
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: colors.foreground,
+                          fontSize: sizes.sm,
+                          fontWeight: "700",
+                        }}
+                      >
+                        Confirm Download & Installation on Daemon Host
+                      </Text>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                        Approve running the listed installer(s) for{" "}
+                        {approvedToolsToInstall.join(", ")} on your Paseo daemon host now?
+                      </Text>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                        <ActionButton
+                          label={
+                            ensureDepsMutation.isPending
+                              ? "Installing..."
+                              : `Approve & Install (${approvedToolsToInstall.join(", ")})`
+                          }
+                          icon="Download"
+                          variant="primary"
+                          disabled={ensureDepsMutation.isPending}
+                          onPress={() => ensureDepsMutation.mutate(approvedToolsToInstall)}
+                          theme={theme}
+                        />
+                        <ActionButton
+                          label="Decline (Leave Uninstalled)"
+                          icon="X"
+                          disabled={ensureDepsMutation.isPending}
+                          onPress={() => {
+                            setConfirmInstallStep(false);
+                            setInstallPromptDeclined(true);
+                            toast.show("Declined CLI installation. Missing tools left uninstalled.", {
+                              variant: "info",
+                            });
+                          }}
+                          theme={theme}
+                        />
+                      </View>
+                    </View>
+                  ) : (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                      <ActionButton
+                        label={
+                          approvedToolsToInstall.length > 0
+                            ? `Install Selected (${approvedToolsToInstall.join(", ")})...`
+                            : "Select a Tool to Install"
+                        }
+                        icon="Download"
+                        variant="primary"
+                        disabled={
+                          approvedToolsToInstall.length === 0 || ensureDepsMutation.isPending
+                        }
+                        onPress={() => setConfirmInstallStep(true)}
+                        theme={theme}
+                      />
+                      <ActionButton
+                        label="Decline (Leave Uninstalled)"
+                        icon="X"
+                        disabled={ensureDepsMutation.isPending}
+                        onPress={() => {
+                          setConfirmInstallStep(false);
+                          setInstallPromptDeclined(true);
+                          toast.show("Declined CLI installation. Missing tools left uninstalled.", {
+                            variant: "info",
+                          });
+                        }}
+                        theme={theme}
+                      />
+                    </View>
+                  )}
+                </View>
+              </CalloutBanner>
             ) : null}
 
-            {piHealth && !piHealth.available ? (
-              <CalloutBanner
-                title={
-                  piHealth.installing
-                    ? "Installing Pi CLI (pi)..."
-                    : "Pi CLI (pi) Not Found"
-                }
-                message={
-                  piHealth.error ??
-                  "Antigravitly automatically installs Pi (default engine for the Gemini harness) when missing. Click Auto-Install Missing CLIs to install now."
-                }
-                tone="warning"
-                theme={theme}
-              />
+            {missingTools.length > 0 && installPromptDeclined ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                Optional CLI tools left uninstalled: {missingTools.join(", ")}. You can review and
+                install them at any time.
+              </Text>
             ) : null}
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <ActionButton
-                label={
-                  ensureDepsMutation.isPending
-                    ? "Installing / Verifying..."
-                    : missingAnyCli
-                      ? "Auto-Install Missing CLIs"
-                      : "Verify gem, agy & pi"
-                }
-                icon="Download"
-                variant={missingAnyCli ? "primary" : "secondary"}
-                disabled={ensureDepsMutation.isPending}
-                onPress={() => ensureDepsMutation.mutate()}
-                theme={theme}
-              />
+              {missingTools.length > 0 && installPromptDeclined ? (
+                <ActionButton
+                  label="Review Optional CLI Installers..."
+                  icon="Download"
+                  disabled={ensureDepsMutation.isPending}
+                  onPress={() => {
+                    setInstallPromptDeclined(false);
+                    setConfirmInstallStep(false);
+                  }}
+                  theme={theme}
+                />
+              ) : null}
               <ActionButton
                 label="Re-check"
                 icon="RefreshCw"
@@ -267,8 +420,8 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                 Custom gem CLI Path (optional)
               </Text>
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-                Leave blank to use Antigravitly&apos;s built-in fast TypeScript gem runtime and
-                auto-installed ~/.local/bin/gem launcher.
+                Leave blank to use Antigravitly&apos;s built-in TypeScript gem runtime or an
+                installed gem CLI on your PATH.
               </Text>
               <View
                 style={{

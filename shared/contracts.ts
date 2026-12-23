@@ -186,9 +186,60 @@ export const piHealthSchema = z.object({
 });
 export type PiHealth = z.output<typeof piHealthSchema>;
 
+export const INSTALLABLE_TOOL_IDS = ["gem", "agy", "pi"] as const;
+export const installableToolIdSchema = z.enum(INSTALLABLE_TOOL_IDS);
+export type InstallableToolId = z.output<typeof installableToolIdSchema>;
+
+export interface InstallableCliDescriptor {
+  id: InstallableToolId;
+  name: string;
+  purpose: string;
+  sourceUrl: string;
+  fallbackSource: string | null;
+  targetPathHint: string;
+}
+
+export function getInstallableCliCatalog(
+  platform: HostPlatform,
+): Record<InstallableToolId, InstallableCliDescriptor> {
+  const isWin = platform === "win32";
+  return {
+    gem: {
+      id: "gem",
+      name: "gem CLI (optional)",
+      purpose:
+        "Standalone terminal CLI for Gemini Web. Paseo's Gemini provider and local gateway already run via the embedded runtime without installing this CLI.",
+      sourceUrl: isWin
+        ? "https://raw.githubusercontent.com/iolmoapp/gem/main/install.ps1"
+        : "https://raw.githubusercontent.com/iolmoapp/gem/main/install.sh",
+      fallbackSource: "Local launcher script for Antigravitly's embedded gateway (if offline)",
+      targetPathHint: isWin ? "%USERPROFILE%\\.local\\bin\\gem.cmd" : "~/.local/bin/gem",
+    },
+    agy: {
+      id: "agy",
+      name: "Antigravity CLI (agy)",
+      purpose: "Required for multi-account Antigravity sign-in and Antigravity quota tracking.",
+      sourceUrl: isWin
+        ? "https://antigravity.google/cli/install.ps1"
+        : "https://antigravity.google/cli/install.sh",
+      fallbackSource: null,
+      targetPathHint: isWin ? "%USERPROFILE%\\.local\\bin\\agy.exe" : "~/.local/bin/agy",
+    },
+    pi: {
+      id: "pi",
+      name: "Pi Coding Agent (pi)",
+      purpose: "Optional coding harness engine for running Gemini Web models via Pi.",
+      sourceUrl: isWin ? "https://pi.dev/install.ps1" : "https://pi.dev/install.sh",
+      fallbackSource: "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+      targetPathHint: isWin ? "%APPDATA%\\npm\\pi.cmd" : "~/.local/bin/pi",
+    },
+  };
+}
+
 export const gemHealthSchema = z.object({
   available: z.boolean(),
   embedded: z.boolean(),
+  cliInstalled: z.boolean().optional(),
   version: z.string().nullable(),
   resolvedPath: z.string().nullable(),
   source: z.enum(["embedded", "setting", "env", "standard", "path", "missing"]),
@@ -366,7 +417,10 @@ export const envStatusRpc = defineRpc({
 
 export const ensureDepsRpc = defineRpc({
   name: "env.ensure-deps",
-  input: z.object({}),
+  input: z.object({
+    approved: z.literal(true),
+    tools: z.array(installableToolIdSchema).min(1).max(3),
+  }),
   output: z.object({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,

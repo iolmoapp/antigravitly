@@ -574,8 +574,8 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
         autoInstalled: false,
         installing: Boolean(agyInstallInFlight),
         error: agyInstallInFlight
-          ? "Installing Antigravity CLI (agy) automatically..."
-          : "Antigravity CLI (agy) is not installed yet.",
+          ? "Installing Antigravity CLI (agy) after user approval..."
+          : "Antigravity CLI (agy) is not installed. Approve installation in Antigravitly Settings to install it.",
       };
     }
 
@@ -602,8 +602,7 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
   }
 
   /**
-   * Auto-installs Google's official Antigravity CLI (`agy`) when missing on the daemon host
-   * so users never have to run a separate terminal install command.
+   * Installs Google's official Antigravity CLI (`agy`) ONLY when explicitly approved by the user.
    */
   async function ensureInstalled(): Promise<AgyHealth> {
     const existing = await resolveAgyBinary();

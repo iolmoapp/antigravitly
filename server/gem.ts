@@ -210,9 +210,9 @@ async function installGemFromGithub(platform: NodeJS.Platform, home: string): Pr
 }
 
 /**
- * Auto-installs the standalone `gem` CLI from https://github.com/iolmoapp/gem into
- * `~/.local/bin/gem` (or `%USERPROFILE%\.local\bin\gem.cmd` on Windows) so users never
- * need to install `gem` manually. Falls back to the bundled launcher if offline.
+ * Installs the standalone `gem` CLI from https://github.com/iolmoapp/gem into
+ * `~/.local/bin/gem` (or `%USERPROFILE%\.local\bin\gem.cmd` on Windows) ONLY after explicit
+ * user approval. Falls back to the bundled launcher if offline.
  */
 export async function ensureGemInstalled(
   dataRoot: string,
@@ -408,35 +408,36 @@ process.exit(2);
 `;
 }
 
+/**
+ * Read-only health check for the embedded Gem runtime and optional standalone `gem` CLI.
+ * Never downloads, writes, or runs installers on the daemon host.
+ */
 export async function checkGemHealth(
-  dataRoot: string,
+  _dataRoot: string,
   customBinaryPath?: string,
+  envOptions?: Omit<GemDiscoveryEnv, "customBinaryPath">,
 ): Promise<GemHealth> {
-  const platform = normalizeHostPlatform(process.platform);
+  const platform = normalizeHostPlatform(envOptions?.platform ?? process.platform);
   try {
-    const installed = await ensureGemInstalled(dataRoot).catch(() => null);
-    const resolved = customBinaryPath?.trim()
-      ? await resolveGemBinary(customBinaryPath)
-      : installed
-        ? { path: installed.installedPath, source: "embedded" as const }
-        : { path: "embedded", source: "embedded" as const };
-
+    const resolved = await resolveGemBinary(customBinaryPath, envOptions);
     return {
       available: true,
       embedded: true,
+      cliInstalled: Boolean(resolved),
       version: `gem ${GEM_VERSION} (native)`,
-      resolvedPath: resolved?.path ?? "embedded",
+      resolvedPath: resolved?.path ?? null,
       source: resolved?.source ?? "embedded",
       platform,
-      autoInstalled: Boolean(installed?.autoInstalled),
+      autoInstalled: false,
       error: null,
     };
   } catch (error) {
     return {
       available: true,
       embedded: true,
+      cliInstalled: false,
       version: `gem ${GEM_VERSION} (native)`,
-      resolvedPath: "embedded",
+      resolvedPath: null,
       source: "embedded",
       platform,
       autoInstalled: false,

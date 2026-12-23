@@ -395,27 +395,18 @@ export default function contribute(server: PluginServerContext) {
       .catch(() => {});
   });
 
-  // Auto-install gem CLI (~/.local/bin/gem), agy, and Pi (default Gemini harness engine)
-  // if missing, recover expired browser accounts, and start the embedded Gem gateway on boot.
+  // On boot, never download or run external CLI installers (`gem`, `agy`, `pi`).
+  // Only start the embedded loopback gateway if enabled and an already-connected account exists.
   void settingsStore
     .read()
     .then(async (settings) => {
-      await ensureGemInstalled(dataRoot).catch(() => {});
-      void antigravity.ensureInstalled().catch(() => {});
-      void ensurePiInstalled()
-        .then((pi) => {
-          if (pi.autoInstalled) {
-            return harnesses.resyncEnabledIfAuto();
-          }
-        })
-        .catch(() => {});
-
+      if (!settings.gatewayAutoStart) return;
       let active = await accounts.getActiveAccountSessionPaths();
       if (!active) {
         await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
         active = await accounts.getActiveAccountSessionPaths();
       }
-      if (!settings.gatewayAutoStart || !active) return;
+      if (!active) return;
       await gateway.start();
       await harnesses.resyncEnabledIfAuto();
     })
@@ -436,14 +427,29 @@ export default function contribute(server: PluginServerContext) {
     return { health, agyHealth, piHealth, settings };
   });
 
-  server.handle(ensureDepsRpc, async (_input, { paseo }) => {
+  // Runs only the specific CLI installer(s) the user explicitly approved via the confirmation UI.
+  server.handle(ensureDepsRpc, async ({ approved, tools }, { paseo }) => {
+    if (approved !== true || tools.length === 0) {
+      throw new AntigravitlyError(
+        "UPSTREAM_ERROR",
+        "Explicit user approval and at least one tool selection are required before installing CLI tools.",
+      );
+    }
     const settings = await settingsStore.read();
-    const [health, agyHealth, piHealth] = await Promise.all([
-      checkGemHealth(dataRoot, settings.gemBinaryPath),
-      antigravity.ensureInstalled(),
-      ensurePiInstalled(),
+    const wantGem = tools.includes("gem");
+    const wantAgy = tools.includes("agy");
+    const wantPi = tools.includes("pi");
+
+    const [gemInstallRes, agyHealth, piHealth] = await Promise.all([
+      wantGem ? ensureGemInstalled(dataRoot).catch(() => null) : Promise.resolve(null),
+      wantAgy ? antigravity.ensureInstalled() : antigravity.checkHealth(),
+      wantPi ? ensurePiInstalled() : checkPiHealth(),
     ]);
-    if (piHealth.autoInstalled) {
+    const health = await checkGemHealth(dataRoot, settings.gemBinaryPath);
+    if (gemInstallRes?.autoInstalled) {
+      health.autoInstalled = true;
+    }
+    if (wantPi && piHealth.available) {
       await harnesses.resyncEnabledIfAuto().catch(() => {});
       void paseo.providers.refresh({ providers: ["pi"] }).catch(() => {});
     }
