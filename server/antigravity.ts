@@ -1,7 +1,7 @@
-import { access, chmod, copyFile, lstat, readdir, readlink, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { access, chmod, copyFile, cp, lstat, mkdir, readdir, readFile, readlink, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, posix, win32 } from "node:path";
+import { basename, delimiter, dirname, join, posix, win32 } from "node:path";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import type {
   AccountSummary,
@@ -85,6 +85,85 @@ async function isRunnableFile(filePath: string, platform: NodeJS.Platform): Prom
   } catch {
     return false;
   }
+}
+
+export function isUsableNodeBinary(
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!candidate) return false;
+  const lower = candidate.toLowerCase();
+  if (
+    lower.includes("paseo helper") ||
+    lower.includes("electron") ||
+    lower.includes(".app/contents/frameworks")
+  ) {
+    return false;
+  }
+  const base = platform === "win32" ? win32.basename(lower) : basename(lower);
+  if (base !== "node" && base !== "node.exe") return false;
+  try {
+    const st = statSync(candidate);
+    if (!st.isFile()) return false;
+    if (platform === "win32") return true;
+    return (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a real standalone Node.js binary on the daemon host, rejecting Electron helper
+ * executables (e.g. `Paseo Helper (Plugin)`) which crash when spawned as a launch wrap.
+ */
+export function resolveSystemNodeBin(options?: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  env?: Record<string, string | undefined>;
+  execPath?: string;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  const home = options?.homeDir ?? homedir();
+  const env = options?.env ?? process.env;
+  const execPath = options?.execPath ?? process.execPath;
+
+  const fromEnv = env.ANTIGRAVITLY_NODE_BIN?.trim();
+  if (fromEnv && isUsableNodeBinary(fromEnv, platform)) return fromEnv;
+
+  if (isUsableNodeBinary(execPath, platform)) return execPath;
+
+  const exeName = platform === "win32" ? "node.exe" : "node";
+  const rawPath = env.PATH ?? env.Path ?? "";
+  for (const dir of rawPath.split(platform === "win32" ? ";" : delimiter)) {
+    const clean = dir.trim().replace(/^"|"$/g, "");
+    if (!clean) continue;
+    const candidate = joinForPlatform(platform, clean, exeName);
+    if (isUsableNodeBinary(candidate, platform)) return candidate;
+  }
+
+  const fallbacks =
+    platform === "win32"
+      ? [
+          "C:\\Program Files\\nodejs\\node.exe",
+          joinForPlatform(platform, home, "AppData", "Roaming", "nvm", "current", "node.exe"),
+        ]
+      : [
+          joinForPlatform(platform, home, ".local", "bin", "node"),
+          joinForPlatform(platform, home, ".local", "node-current", "bin", "node"),
+          joinForPlatform(platform, home, ".local", "share", "pi-node", "current", "bin", "node"),
+          "/opt/homebrew/bin/node",
+          "/usr/local/bin/node",
+          "/usr/bin/node",
+          joinForPlatform(platform, home, ".volta", "bin", "node"),
+          joinForPlatform(platform, home, ".fnm", "current", "bin", "node"),
+          joinForPlatform(platform, home, ".nvm", "current", "bin", "node"),
+        ];
+
+  for (const candidate of fallbacks) {
+    if (isUsableNodeBinary(candidate, platform)) return candidate;
+  }
+
+  return "node";
 }
 
 export async function resolveAgyBinary(): Promise<string | null> {
@@ -333,7 +412,12 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
   const usageCache = new Map<string, { value: AntigravityUsageSummary; expiresAt: number }>();
   const usageInFlight = new Map<string, Promise<AntigravityUsageSummary>>();
   let systemStatusCache: { email: string | null; checkedAt: number } | null = null;
-  const isolatedEmailCache = new Map<string, { email: string | null; checkedAt: number }>();
+  let systemStatusInFlight: Promise<string | null> | null = null;
+  const isolatedEmailCache = new Map<
+    string,
+    { email: string | null; checkedAt: number; tokenMtimeMs: number | null }
+  >();
+  const isolatedEmailInFlight = new Map<string, Promise<string | null>>();
   let agyInstallInFlight: Promise<AgyHealth> | null = null;
   let agyAutoInstalled = false;
 
@@ -341,7 +425,11 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     return join(accountsRoot, accountId, "agy-home");
   }
 
-  async function hasIsolatedToken(accountId: string): Promise<boolean> {
+  function isolatedEmailMetaPath(accountId: string): string {
+    return join(isolatedHomeForAccount(accountId), ".antigravitly-agy-email.json");
+  }
+
+  async function getIsolatedTokenMtimeMs(accountId: string): Promise<number | null> {
     const home = isolatedHomeForAccount(accountId);
     await ensureFileStorageToken(home).catch(() => {});
     // agy uses antigravity-oauth-token under AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (fallback writes -unified).
@@ -350,57 +438,129 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
       join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
       join(home, ".gemini", "antigravity-unified-session"),
     ];
+    let latestMtime: number | null = null;
     for (const candidate of candidates) {
       try {
-        await access(candidate, constants.R_OK);
-        return true;
+        const info = await stat(candidate);
+        if (info.isFile()) {
+          if (latestMtime === null || info.mtimeMs > latestMtime) {
+            latestMtime = info.mtimeMs;
+          }
+        }
       } catch {
         // Try next candidate path.
       }
     }
-    return false;
+    return latestMtime;
+  }
+
+  async function readPersistedIsolatedEmail(accountId: string): Promise<string | null> {
+    try {
+      const raw = await readFile(isolatedEmailMetaPath(accountId), "utf8");
+      const parsed = JSON.parse(raw) as { email?: unknown };
+      if (typeof parsed.email === "string" && parsed.email.includes("@")) {
+        return parsed.email.trim().toLowerCase();
+      }
+    } catch {
+      // Cache file absent or unreadable.
+    }
+    return null;
+  }
+
+  async function writePersistedIsolatedEmail(accountId: string, email: string | null): Promise<void> {
+    const metaPath = isolatedEmailMetaPath(accountId);
+    if (!email) {
+      await unlink(metaPath).catch(() => {});
+      return;
+    }
+    await mkdir(dirname(metaPath), { recursive: true, mode: 0o700 }).catch(() => {});
+    await writeFile(
+      metaPath,
+      JSON.stringify({ email: email.trim().toLowerCase(), updatedAt: new Date().toISOString() }) + "\n",
+      { encoding: "utf8", mode: 0o600 },
+    ).catch(() => {});
   }
 
   async function getSystemSignedInEmail(force = false): Promise<string | null> {
-    if (!force && systemStatusCache && Date.now() - systemStatusCache.checkedAt < 30_000) {
+    if (!force && systemStatusCache && Date.now() - systemStatusCache.checkedAt < 5 * 60_000) {
       return systemStatusCache.email;
     }
-    const bin = await resolveAgyBinary();
-    if (!bin) {
-      systemStatusCache = { email: null, checkedAt: Date.now() };
-      return null;
+    if (!force && systemStatusInFlight) {
+      return systemStatusInFlight;
     }
-    const res = await runAgyCommand({
-      binaryPath: bin,
-      isolatedHome: null,
-      args: ["login", "--status"],
-      timeoutMs: 8000,
-    }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
-    const email = res.ok ? parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`) : null;
-    systemStatusCache = { email, checkedAt: Date.now() };
-    return email;
+    const job = (async () => {
+      const bin = await resolveAgyBinary();
+      if (!bin) {
+        systemStatusCache = { email: null, checkedAt: Date.now() };
+        return null;
+      }
+      const res = await runAgyCommand({
+        binaryPath: bin,
+        isolatedHome: null,
+        args: ["login", "--status"],
+        timeoutMs: 8000,
+      }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
+      const email = res.ok ? parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`) : null;
+      systemStatusCache = { email, checkedAt: Date.now() };
+      return email;
+    })().finally(() => {
+      if (systemStatusInFlight === job) systemStatusInFlight = null;
+    });
+    systemStatusInFlight = job;
+    return job;
   }
 
   async function getIsolatedSignedInEmail(accountId: string, force = false): Promise<string | null> {
-    if (!(await hasIsolatedToken(accountId))) {
+    const tokenMtimeMs = await getIsolatedTokenMtimeMs(accountId);
+    if (tokenMtimeMs === null) {
       isolatedEmailCache.delete(accountId);
       return null;
     }
     const cached = isolatedEmailCache.get(accountId);
-    if (!force && cached && Date.now() - cached.checkedAt < 60_000) {
+    if (
+      !force &&
+      cached &&
+      cached.tokenMtimeMs === tokenMtimeMs &&
+      Date.now() - cached.checkedAt < 5 * 60_000
+    ) {
       return cached.email;
     }
-    const bin = await resolveAgyBinary();
-    if (!bin) return null;
-    const res = await runAgyCommand({
-      binaryPath: bin,
-      isolatedHome: isolatedHomeForAccount(accountId),
-      args: ["login", "--status"],
-      timeoutMs: 8000,
-    }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
-    const email = res.ok ? parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`) : null;
-    isolatedEmailCache.set(accountId, { email, checkedAt: Date.now() });
-    return email;
+    if (!force) {
+      // Fast path on daemon startup: reuse persisted verified email while token file exists so
+      // `accounts.list`, `usage.discover`, and `agent.open.before` never spawn multiple agy CLIs.
+      const persisted = await readPersistedIsolatedEmail(accountId);
+      if (persisted) {
+        isolatedEmailCache.set(accountId, {
+          email: persisted,
+          checkedAt: Date.now(),
+          tokenMtimeMs,
+        });
+        return persisted;
+      }
+      const inFlight = isolatedEmailInFlight.get(accountId);
+      if (inFlight) return inFlight;
+    }
+
+    const job = (async () => {
+      const bin = await resolveAgyBinary();
+      if (!bin) return null;
+      const res = await runAgyCommand({
+        binaryPath: bin,
+        isolatedHome: isolatedHomeForAccount(accountId),
+        args: ["login", "--status"],
+        timeoutMs: 8000,
+      }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
+      const email = res.ok ? parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`) : null;
+      isolatedEmailCache.set(accountId, { email, checkedAt: Date.now(), tokenMtimeMs });
+      await writePersistedIsolatedEmail(accountId, email);
+      return email;
+    })().finally(() => {
+      if (isolatedEmailInFlight.get(accountId) === job) {
+        isolatedEmailInFlight.delete(accountId);
+      }
+    });
+    isolatedEmailInFlight.set(accountId, job);
+    return job;
   }
 
   async function checkHealth(): Promise<AgyHealth> {
@@ -537,22 +697,24 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     const pending = pendingLogins.get(account.id);
     const activeId = settings.activeAgyAccountId;
 
-    if (isoEmail) {
-      return {
-        mode: "isolated",
-        connected: true,
-        signedInEmail: isoEmail,
-        isActiveForAgy: activeId === account.id,
-        pendingLoginUrl: pending?.authUrl ?? null,
-      };
-    }
-
+    // Prefer host system login whenever it already matches this account so default host agy
+    // sessions run natively without unnecessary isolation wrapping.
     if (sysEmail && googleEmailsMatch(sysEmail, account.email)) {
       return {
         mode: "system",
         connected: true,
         signedInEmail: sysEmail,
         isActiveForAgy: activeId === null || activeId === account.id,
+        pendingLoginUrl: pending?.authUrl ?? null,
+      };
+    }
+
+    if (isoEmail) {
+      return {
+        mode: "isolated",
+        connected: true,
+        signedInEmail: isoEmail,
+        isActiveForAgy: activeId === account.id,
         pendingLoginUrl: pending?.authUrl ?? null,
       };
     }
@@ -746,6 +908,7 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
       );
     }
 
+    await ensureSharedLinks(pending.isolatedHome).catch(() => {});
     usageCache.delete(accountId);
     const usage = await getUsage(
       { id: accountId, email: pending.expectedEmail },
@@ -826,7 +989,7 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     return pending;
   }
 
-  async function replaceSymlinkOrEmptyDir(source: string, dest: string): Promise<void> {
+  async function replaceSymlinkOrMergeDir(source: string, dest: string): Promise<void> {
     const existing = await lstat(dest).catch(() => null);
     if (existing) {
       if (existing.isSymbolicLink()) {
@@ -835,8 +998,19 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
         await unlink(dest);
       } else if (existing.isDirectory()) {
         const entries = await readdir(dest).catch(() => null);
-        // agy login creates empty brain/ and conversations/ dirs before first launch.
-        if (!entries || entries.length > 0) return;
+        if (!entries) return;
+        // Migrate any locally created conversations/brain files into the shared host directory
+        // before symlinking so Forkly, resume, and cross-account switches never lose history.
+        if (entries.length > 0) {
+          await mkdir(source, { recursive: true }).catch(() => {});
+          for (const entry of entries) {
+            const srcItem = join(dest, entry);
+            const dstItem = join(source, entry);
+            if (!existsSync(dstItem)) {
+              await cp(srcItem, dstItem, { recursive: true }).catch(() => {});
+            }
+          }
+        }
         await rm(dest, { recursive: true, force: true });
       } else {
         return;
@@ -863,9 +1037,57 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     for (const [source, dest] of links) {
       try {
         await access(source, constants.R_OK);
-        await replaceSymlinkOrEmptyDir(source, dest);
+        await replaceSymlinkOrMergeDir(source, dest);
       } catch {
         // Skip optional host directories that do not exist.
+      }
+    }
+  }
+
+  async function buildMergedConfigDir(
+    configSource: string,
+    mergedConfigDir: string,
+    realHome: string,
+  ): Promise<void> {
+    const existing = await lstat(mergedConfigDir).catch(() => null);
+    if (existing?.isSymbolicLink()) {
+      await unlink(mergedConfigDir);
+    }
+    await ensurePrivateDir(mergedConfigDir);
+
+    const entries = await readdir(configSource).catch(() => []);
+    for (const entry of entries) {
+      await replaceSymlinkOrMergeDir(join(configSource, entry), join(mergedConfigDir, entry)).catch(
+        () => {},
+      );
+    }
+
+    // Preserve MCPsly's empty mcp_config.json shadow when MCPsly is enabled so Antigravitly
+    // wrapping first never leaks global ~/.gemini/config/mcp_config.json into Paseo sessions.
+    const paseoHome = process.env.PASEO_HOME?.trim() || join(realHome, ".paseo");
+    const mcpslyMcpShadow = join(
+      paseoHome,
+      "plugin-data",
+      "mcpsly",
+      "shadow",
+      "gemini",
+      "config",
+      "mcp_config.json",
+    );
+    if (existsSync(mcpslyMcpShadow)) {
+      let mcpslyEnabled = false;
+      try {
+        const cfg = JSON.parse(await readFile(join(paseoHome, "config.json"), "utf8")) as {
+          plugins?: { mcpsly?: { enabled?: boolean } };
+        };
+        mcpslyEnabled = cfg.plugins?.mcpsly?.enabled === true;
+      } catch {
+        mcpslyEnabled = false;
+      }
+      if (mcpslyEnabled) {
+        const destMcp = join(mergedConfigDir, "mcp_config.json");
+        await rm(destMcp, { recursive: true, force: true }).catch(() => {});
+        await symlink(mcpslyMcpShadow, destMcp).catch(() => {});
       }
     }
   }
@@ -888,8 +1110,9 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
       return join(isolatedHome, ".gemini");
     }
 
+    const realHome = homedir();
     const isoGemini = join(isolatedHome, ".gemini");
-    const hostGemini = join(homedir(), ".gemini");
+    const hostGemini = join(realHome, ".gemini");
     const configSource =
       existingGeminiDir && existingGeminiDir !== sessionGemini
         ? join(existingGeminiDir, "config")
@@ -898,7 +1121,6 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     const entries: Array<[string, string]> = [
       [join(isoGemini, "antigravity-cli"), join(sessionGemini, "antigravity-cli")],
       [join(isoGemini, "antigravity-unified-session"), join(sessionGemini, "antigravity-unified-session")],
-      [configSource, join(sessionGemini, "config")],
       [join(hostGemini, "antigravity"), join(sessionGemini, "antigravity")],
       [join(hostGemini, "sandbox"), join(sessionGemini, "sandbox")],
     ];
@@ -906,10 +1128,16 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     for (const [source, dest] of entries) {
       try {
         await access(source, constants.R_OK);
-        await replaceSymlinkOrEmptyDir(source, dest);
+        await replaceSymlinkOrMergeDir(source, dest);
       } catch {
         // Skip optional entries that do not exist on this host.
       }
+    }
+
+    if (existsSync(configSource)) {
+      await buildMergedConfigDir(configSource, join(sessionGemini, "config"), realHome).catch(
+        () => {},
+      );
     }
 
     return sessionGemini;
@@ -917,8 +1145,9 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
 
   const WRAP_LAUNCHER_SOURCE = `#!/usr/bin/env node
 // Antigravitly cooperative launcher wrapper for isolated Antigravity (agy) accounts.
-// Preserves sibling plugins' PASEO_AGY_GEMINI_DIR config (e.g. SKILLsly skills) while binding
-// antigravity-cli OAuth auth to the selected isolated account.
+// Preserves sibling plugins' PASEO_AGY_GEMINI_DIR config (SKILLsly skills + MCPsly mcp_config.json)
+// while binding antigravity-cli OAuth auth to the selected isolated account and restoring real HOME
+// so git, ssh, gh, MCP servers, and shell tools keep working normally.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -966,7 +1195,7 @@ function resolveCommand(cmd) {
   const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const extraDirs =
     process.platform === "win32"
-      ? []
+      ? [path.join(realHome, ".local", "bin")]
       : [
           path.join(realHome, ".local", "bin"),
           "/opt/homebrew/bin",
@@ -993,6 +1222,16 @@ function replaceLink(src, dest) {
   fs.symlinkSync(src, dest);
 }
 
+function isMcpslyEnabled(paseoHome) {
+  try {
+    const raw = fs.readFileSync(path.join(paseoHome, "config.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed?.plugins?.mcpsly?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 function buildEffectiveGeminiDir() {
   if (!authGeminiDir || !mergedDir || process.platform === "win32") {
     return authGeminiDir || process.env.PASEO_AGY_GEMINI_DIR?.trim() || "";
@@ -1010,9 +1249,27 @@ function buildEffectiveGeminiDir() {
     path.join(authGeminiDir, "antigravity-unified-session"),
     path.join(mergedDir, "antigravity-unified-session"),
   );
-  replaceLink(configSource, path.join(mergedDir, "config"));
   replaceLink(path.join(hostGeminiDir, "antigravity"), path.join(mergedDir, "antigravity"));
   replaceLink(path.join(hostGeminiDir, "sandbox"), path.join(mergedDir, "sandbox"));
+
+  // Build merged config directory so we preserve SKILLsly's skills/ AND MCPsly's empty mcp_config.json.
+  const mergedConfig = path.join(mergedDir, "config");
+  try {
+    if (fs.lstatSync(mergedConfig).isSymbolicLink()) fs.unlinkSync(mergedConfig);
+  } catch {
+    // Does not exist yet.
+  }
+  fs.mkdirSync(mergedConfig, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(configSource)) {
+    for (const name of fs.readdirSync(configSource)) {
+      replaceLink(path.join(configSource, name), path.join(mergedConfig, name));
+    }
+  }
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(realHome, ".paseo");
+  const mcpslyMcpShadow = path.join(paseoHome, "plugin-data", "mcpsly", "shadow", "gemini", "config", "mcp_config.json");
+  if (fs.existsSync(mcpslyMcpShadow) && isMcpslyEnabled(paseoHome)) {
+    replaceLink(mcpslyMcpShadow, path.join(mergedConfig, "mcp_config.json"));
+  }
   return mergedDir;
 }
 
@@ -1021,9 +1278,10 @@ const args = process.argv.slice(cmdIndex + 1);
 const baseName = path.basename(command).replace(/\\.exe$/i, "");
 const effectiveGeminiDir = buildEffectiveGeminiDir();
 
+const childEnv = { ...process.env };
 if (authGeminiDir) {
   // Keep file-based token storage active in isolated sessions so macOS Keychain never prompts.
-  process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  childEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
   try {
     const cliDir = path.join(authGeminiDir, "antigravity-cli");
     const primaryTok = path.join(cliDir, "antigravity-oauth-token");
@@ -1041,6 +1299,7 @@ if (authGeminiDir) {
   }
 }
 
+let passedGeminiDir = false;
 if (effectiveGeminiDir && baseName === "agy" && args[0] === "acp") {
   const hasGeminiFlag = args.some(
     (arg) =>
@@ -1051,10 +1310,18 @@ if (effectiveGeminiDir && baseName === "agy" && args[0] === "acp") {
   );
   if (!hasGeminiFlag) {
     args.splice(1, 0, "--gemini-dir", effectiveGeminiDir);
+    passedGeminiDir = true;
   }
 }
 
-const child = spawn(command, args, { stdio: "inherit" });
+// Once --gemini-dir binds agy acp's OAuth auth to the isolated account, restore real HOME/USERPROFILE
+// for the agy process so shell tools, git, ssh, gh, and MCP servers use the user's real home dir.
+if (passedGeminiDir && realHome) {
+  childEnv.HOME = realHome;
+  childEnv.USERPROFILE = realHome;
+}
+
+const child = spawn(command, args, { stdio: "inherit", env: childEnv });
 const forwardSignal = (sig) => {
   try {
     child.kill(sig);
@@ -1085,7 +1352,7 @@ child.on("exit", (code, signal) => {
     if (process.platform !== "win32") {
       await chmod(wrapScript, 0o755).catch(() => {});
     }
-    return { nodeBin: process.execPath, wrapScript };
+    return { nodeBin: resolveSystemNodeBin(), wrapScript };
   }
 
   function mergedSessionGeminiDirPath(agentId: string): string {

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   negotiateProviderCapabilities,
@@ -49,13 +49,41 @@ import {
   type SettingsStore,
   writePrivateFileAtomic,
 } from "./settings";
+import { resolveGemCommandSync } from "./gem";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
+  "prompt.image",
   "session.configure",
   "session.persistence",
   "permission",
 ] as const;
+
+const LEGACY_SINGLE_NEWLINE_ATTACHMENT_RE =
+  /([^\n])\n(?=(?:Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n))/g;
+
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/svg+xml": "svg",
+  "image/heic": "heic",
+  "image/heif": "heif",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+};
+
+function extensionForImageMime(mimeType: string): string {
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return MIME_TO_EXT[normalized] ?? "png";
+}
+
+export function normalizeLegacyReplayMessageText(text: string): string {
+  if (!text) return text;
+  return text.replace(LEGACY_SINGLE_NEWLINE_ATTACHMENT_RE, "$1\n\n");
+}
 
 const MAX_AGENT_TOOL_ROUNDS = 12;
 const GEMINI_CONTEXT_WINDOW_MAX_TOKENS = 1_000_000;
@@ -166,6 +194,7 @@ const storedMessageSchema = z.object({
   id: z.string().min(1),
   role: z.enum(["user", "assistant", "reasoning"]),
   text: z.string(),
+  promptText: z.string().optional(),
   clientMessageId: z.string().optional(),
   timestamp: z.string().optional(),
   stats: storedMessageStatsSchema.optional(),
@@ -197,37 +226,100 @@ interface ActiveSession {
   activeTurn?: { abort: AbortController; done: Promise<void> };
 }
 
-function serializeProviderContent(parts: readonly ProviderContent[]): {
+export interface MaterializedImageInfo {
+  path: string;
+  bytes: number;
+  mimeType: string;
+}
+
+async function materializePromptImages(
+  parts: readonly ProviderContent[],
+  attachmentsDir: string,
+  turnId: string,
+): Promise<Map<number, MaterializedImageInfo>> {
+  const saved = new Map<number, MaterializedImageInfo>();
+  let imageOrdinal = 0;
+
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part || part.type !== "image") continue;
+    imageOrdinal += 1;
+    const rawData = part.data.trim();
+    const commaIdx = rawData.startsWith("data:") ? rawData.indexOf(",") : -1;
+    const base64Payload = commaIdx >= 0 ? rawData.slice(commaIdx + 1) : rawData;
+    const buf = Buffer.from(base64Payload, "base64");
+    const ext = extensionForImageMime(part.mimeType);
+    await ensurePrivateDir(attachmentsDir);
+    const filePath = join(attachmentsDir, `${turnId}-image-${imageOrdinal}.${ext}`);
+    await writeFile(filePath, buf, { mode: 0o600 });
+    saved.set(i, {
+      path: filePath,
+      bytes: buf.byteLength,
+      mimeType: part.mimeType,
+    });
+  }
+
+  return saved;
+}
+
+export function serializeProviderContent(
+  parts: readonly ProviderContent[],
+  savedImagesByIndex?: ReadonlyMap<number, MaterializedImageInfo>,
+): {
   displayText: string;
   promptText: string;
 } {
-  const displaySegments: string[] = [];
+  const plainTextSegments: string[] = [];
+  const textAttachmentSegments: string[] = [];
+  const fallbackDisplaySegments: string[] = [];
   const promptSegments: string[] = [];
 
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
     if (part.type === "text") {
-      const labeled = "title" in part && part.title ? `[${part.title}]\n${part.text}` : part.text;
-      if (part.text.trim()) {
-        displaySegments.push(part.text);
+      const trimmed = part.text.trim();
+      if (!trimmed) continue;
+      const isTextAttachment =
+        ("mimeType" in part && part.mimeType === "text/plain") ||
+        ("title" in part && Boolean(part.title)) ||
+        ("contextKind" in part && Boolean(part.contextKind));
+      if (isTextAttachment) {
+        textAttachmentSegments.push(trimmed);
+        const labeled = "title" in part && part.title ? `[${part.title}]\n${trimmed}` : trimmed;
         promptSegments.push(labeled);
+      } else {
+        plainTextSegments.push(trimmed);
+        promptSegments.push(trimmed);
       }
       continue;
     }
     if (part.type === "uploaded_file") {
       const line = `[Attached local file: ${part.fileName} at ${part.path} (${part.mimeType}, ${part.size} bytes)]`;
-      displaySegments.push(`[File: ${part.fileName}]`);
+      fallbackDisplaySegments.push(`[File: ${part.fileName}]`);
       promptSegments.push(line);
       continue;
     }
     if (part.type === "image") {
-      promptSegments.push(`[Attached image (${part.mimeType})]`);
+      const saved = savedImagesByIndex?.get(i);
+      fallbackDisplaySegments.push("[Attached image]");
+      if (saved) {
+        promptSegments.push(
+          `[Attached image saved at ${saved.path} (${part.mimeType}, ${saved.bytes} bytes). Note: Gemini Web text transport does not directly ingest raw image bytes; inspect this local image file with local or MCP tools if needed.]`,
+        );
+      } else {
+        promptSegments.push(
+          `[Attached image (${part.mimeType}). Note: Gemini Web text transport does not directly ingest raw image bytes.]`,
+        );
+      }
       continue;
     }
     if (part.type === "review") {
       const summary = part.comments
         .map((c) => `${c.filePath}:${c.lineNumber}: ${c.body}`)
         .join("\n");
-      promptSegments.push(`[Code review comments in ${part.cwd}]\n${summary}`);
+      const block = `[Code review comments in ${part.cwd}]\n${summary}`;
+      fallbackDisplaySegments.push(block);
+      promptSegments.push(block);
       continue;
     }
     if (
@@ -237,12 +329,20 @@ function serializeProviderContent(parts: readonly ProviderContent[]): {
       part.type === "forge_issue"
     ) {
       const bodyText = part.body ? `\n${part.body}` : "";
-      promptSegments.push(`[${part.type} #${part.number}: ${part.title} (${part.url})]${bodyText}`);
+      const block = `[${part.type} #${part.number}: ${part.title} (${part.url})]${bodyText}`;
+      fallbackDisplaySegments.push(block);
+      promptSegments.push(block);
     }
   }
 
   const promptText = promptSegments.join("\n\n").trim();
-  const displayText = displaySegments.join("\n").trim() || promptText;
+  const userText = plainTextSegments.join("\n\n").trim();
+  const attachmentsText = textAttachmentSegments.join("\n\n").trim();
+  // Separate user text from Paseo text attachments (`Workspace file:`, `Quoted from ...`) with
+  // `\n\n` so Attachly and Forkly recover pills cleanly on reload, fork, and rewind.
+  const structuredDisplay = [userText, attachmentsText].filter(Boolean).join("\n\n").trim();
+  const displayText =
+    structuredDisplay || fallbackDisplaySegments.join("\n").trim() || promptText;
   return { displayText, promptText };
 }
 
@@ -270,10 +370,16 @@ function buildDeduplicatedCatalogModels(
   defaultAccountId: string | null,
 ): ProviderModel[] {
   const connected = accounts.filter((a) => a.connected);
-  if (connected.length === 0) return [];
+  // Fall back to expired/error accounts' cached models so Gemini tabs, fork/rewind, and
+  // the composer Account switcher stay alive while the user refreshes sign-in.
+  const candidates =
+    connected.length > 0
+      ? connected
+      : accounts.filter((a) => a.health !== "disconnected" && a.availableModels.length > 0);
+  if (candidates.length === 0) return [];
 
   const preferredAccount =
-    connected.find((a) => a.id === defaultAccountId) ?? connected[0];
+    candidates.find((a) => a.id === defaultAccountId) ?? candidates[0];
   const preferredModels = buildAccessibleGeminiModels(preferredAccount.availableModels);
   const preferredDefault = preferredAccount.availableModels.find(
     (m) => m.id === preferredAccount.defaultModelId,
@@ -282,13 +388,13 @@ function buildDeduplicatedCatalogModels(
     ? buildAccessibleGeminiModels([preferredDefault])[0]?.gatewayId
     : preferredModels[0]?.gatewayId;
 
-  // Union accessible models across connected accounts without duplicating per account
+  // Union accessible models across candidate accounts without duplicating per account
   // (the composer Account switcher handles picking which Google account backs the session).
   const byGatewayId = new Map<string, AccessibleGeminiModel>();
   for (const m of preferredModels) {
     byGatewayId.set(m.gatewayId, m);
   }
-  for (const acc of connected) {
+  for (const acc of candidates) {
     for (const m of buildAccessibleGeminiModels(acc.availableModels)) {
       if (!byGatewayId.has(m.gatewayId)) {
         byGatewayId.set(m.gatewayId, m);
@@ -350,12 +456,12 @@ function resolveAccountTurnModelArg(account: AccountSummary, gatewayModelId: str
   return gatewayModelId.replace(/^gemini-/, "") || "auto";
 }
 
-function toTimelineItem(item: StoredMessage) {
+function toTimelineItem(item: StoredMessage, options: { replay?: boolean } = {}) {
   if (item.role === "user") {
     return {
       type: "user_message" as const,
       id: item.id,
-      text: item.text,
+      text: options.replay ? normalizeLegacyReplayMessageText(item.text) : item.text,
       clientMessageId: item.clientMessageId,
     };
   }
@@ -434,6 +540,9 @@ export function createAntigravitlyProvider(
       const files = await readdir(sessionsDir).catch(() => []);
       const jsonFiles = files.filter((f) => f.endsWith(".json"));
       await rm(sessionsDir, { recursive: true, force: true });
+      await rm(join(dirname(sessionsDir), "attachments"), { recursive: true, force: true }).catch(
+        () => {},
+      );
       historyEpoch++;
       return jsonFiles.length;
     } finally {
@@ -441,13 +550,15 @@ export function createAntigravitlyProvider(
     }
   }
 
+  let lastStatusRecoverAt = 0;
+
   const registration: ProviderRegistration = {
     id: PROVIDER_ID,
     label: "Gemini",
     description: "Gemini sessions powered by your signed-in Google accounts",
     icon: "assets/antigravitly.svg",
     // Declaring command enables Paseo's session usage popover (usageSession requires a resolved launch).
-    command: ["gem"],
+    command: resolveGemCommandSync(),
     async getCatalogCacheKey() {
       const models = await listCatalogModels();
       return JSON.stringify({
@@ -458,20 +569,27 @@ export function createAntigravitlyProvider(
       });
     },
     async status() {
-      let models = await listCatalogModels();
-      if (models.length > 0) {
+      const { accounts: all } = await accounts.list();
+      const connected = all.filter((a) => a.connected);
+      if (connected.length > 0) {
         return { available: true };
       }
-      // Clicking "Retry" in Paseo's model picker calls status(): auto-reconnect any
-      // browser-linked expired accounts so Gemini recovers without opening Settings.
-      const recovered = await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
-      if (recovered > 0) {
-        options.onAccountsRecovered?.();
-        models = await listCatalogModels();
-        if (models.length > 0) {
-          return { available: true };
+
+      const recoverable = all.filter((a) => a.health !== "disconnected");
+      if (recoverable.length > 0) {
+        // Attempt silent recovery at most once per minute so status() never stalls repeated polls.
+        if (Date.now() - lastStatusRecoverAt > 60_000) {
+          lastStatusRecoverAt = Date.now();
+          const recovered = await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
+          if (recovered > 0) {
+            options.onAccountsRecovered?.();
+          }
         }
+        // Keep the Gemini provider available when accounts are configured (even if expired) so
+        // existing Gemini chats, fork/rewind, and the composer Account switcher remain usable.
+        return { available: true };
       }
+
       return {
         available: false,
         diagnostic:
@@ -555,34 +673,46 @@ export function createAntigravitlyProvider(
         typeof input.config.env?.ANTIGRAVITLY_ACCOUNT_ID === "string"
           ? input.config.env.ANTIGRAVITLY_ACCOUNT_ID.trim()
           : "";
-      const requestedOptionAccountId =
+      const explicitOptionAccountId =
         typeof input.config.providerOptions?.accountId === "string"
           ? input.config.providerOptions.accountId
           : typeof input.config.settings?.accountId === "string"
             ? input.config.settings.accountId
-            : envAccountId || undefined;
+            : undefined;
+      const requestedOptionAccountId = explicitOptionAccountId || envAccountId || undefined;
       const legacyModelAccountId =
         input.config.model && input.config.model.includes(":")
           ? input.config.model.slice(0, input.config.model.indexOf(":"))
           : undefined;
+      const nonDisconnectedAccounts = allAccounts.filter((a) => a.health !== "disconnected");
 
       const resolvedAccount =
-        (existing && connectedAccounts.find((a) => a.id === existing.accountId)) ||
+        (explicitOptionAccountId &&
+          (connectedAccounts.find((a) => a.id === explicitOptionAccountId) ??
+            nonDisconnectedAccounts.find((a) => a.id === explicitOptionAccountId))) ||
+        (existing &&
+          (connectedAccounts.find((a) => a.id === existing.accountId) ??
+            nonDisconnectedAccounts.find((a) => a.id === existing.accountId))) ||
         (requestedOptionAccountId &&
-          connectedAccounts.find((a) => a.id === requestedOptionAccountId)) ||
-        (legacyModelAccountId && connectedAccounts.find((a) => a.id === legacyModelAccountId)) ||
+          (connectedAccounts.find((a) => a.id === requestedOptionAccountId) ??
+            nonDisconnectedAccounts.find((a) => a.id === requestedOptionAccountId))) ||
+        (legacyModelAccountId &&
+          (connectedAccounts.find((a) => a.id === legacyModelAccountId) ??
+            nonDisconnectedAccounts.find((a) => a.id === legacyModelAccountId))) ||
         connectedAccounts.find((a) => a.id === defaultAccountId) ||
-        connectedAccounts[0];
+        connectedAccounts[0] ||
+        nonDisconnectedAccounts.find((a) => a.id === defaultAccountId) ||
+        nonDisconnectedAccounts[0];
 
       if (!existing && !resolvedAccount) {
         throw new Error(
-          "No connected Gemini Web account is available. Connect an account in Antigravitly first.",
+          "No Google account is configured in Antigravitly. Add an account in Antigravitly first.",
         );
       }
 
       if (existing && !resolvedAccount && input.history !== "replay") {
         throw new Error(
-          "The Google account bound to this session is disconnected. Reconnect it in Antigravitly.",
+          "The Google account bound to this session was removed or disconnected. Reconnect it in Antigravitly.",
         );
       }
 
@@ -596,6 +726,7 @@ export function createAntigravitlyProvider(
       const conversation: StoredConversation = existing
         ? {
             ...existing,
+            accountId: resolvedAccount ? resolvedAccount.id : existing.accountId,
             modelId: resolvedAccount
               ? resolveHydratedModelIdForAccount(resolvedAccount, existing.modelId)
               : existing.modelId,
@@ -680,7 +811,7 @@ export function createAntigravitlyProvider(
           emit({
             type: "timeline.item",
             sessionId: input.sessionId,
-            item: toTimelineItem(item),
+            item: toTimelineItem(item, { replay: true }),
           });
         }
       }
@@ -741,18 +872,30 @@ export function createAntigravitlyProvider(
         return failPrompt("Antigravitly currently supports standard chat messages only.");
       }
 
-      const { displayText, promptText } = serializeProviderContent(prompt.input.content);
-      if (!promptText) {
+      const messageContent = prompt.input.content;
+      const hasAnyContent = messageContent.some(
+        (part) =>
+          part.type === "image" ||
+          part.type === "uploaded_file" ||
+          part.type === "review" ||
+          part.type === "github_pr" ||
+          part.type === "github_issue" ||
+          part.type === "forge_change_request" ||
+          part.type === "forge_issue" ||
+          (part.type === "text" && part.text.trim().length > 0),
+      );
+      if (!hasAnyContent) {
         return failPrompt("Enter a message before sending.");
       }
 
       const turnId = randomUUID();
       const turnStartedAtMs = Date.now();
       const abort = new AbortController();
+      const initialSerialized = serializeProviderContent(messageContent);
       const userMessage: StoredMessage = {
         id: `user:${turnId}`,
         role: "user",
-        text: displayText,
+        text: initialSerialized.displayText,
         clientMessageId: prompt.clientMessageId,
         timestamp: new Date(turnStartedAtMs).toISOString(),
       };
@@ -823,13 +966,29 @@ export function createAntigravitlyProvider(
       };
 
       const done = (async () => {
+        const attachmentsDir = join(dirname(sessionsDir), "attachments", session.key);
+        const savedImages = await materializePromptImages(
+          messageContent,
+          attachmentsDir,
+          turnId,
+        ).catch(() => new Map<number, MaterializedImageInfo>());
+        const { displayText, promptText } = serializeProviderContent(
+          messageContent,
+          savedImages,
+        );
+        const persistedUserMessage: StoredMessage = {
+          ...userMessage,
+          text: displayText,
+          ...(promptText !== displayText ? { promptText } : {}),
+        };
+
         const [settings, { accounts: allAccounts }] = await Promise.all([
           settingsStore.read(),
           accounts.list(),
         ]);
         const pendingConversation: StoredConversation = {
           ...session.conversation,
-          messages: [...session.conversation.messages, userMessage],
+          messages: [...session.conversation.messages, persistedUserMessage],
         };
         await persistConversation(session, pendingConversation);
         session.conversation = pendingConversation;
@@ -853,7 +1012,8 @@ export function createAntigravitlyProvider(
           for (let i = priorMessages.length - 1; i >= 0; i--) {
             const msg = priorMessages[i]!;
             const prefix = msg.role === "user" ? "User" : "Assistant";
-            const line = `${prefix}: ${msg.text.trim()}`;
+            const content = (msg.promptText ?? msg.text).trim();
+            const line = `${prefix}: ${content}`;
             if (used + line.length + 2 > budget) break;
             transcriptLines.unshift(line);
             used += line.length + 2;

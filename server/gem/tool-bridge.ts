@@ -19,7 +19,42 @@ export interface CompiledGatewayRequest {
   effort: string;
 }
 
-function stringifyContent(content: unknown): string {
+export interface CompileGatewayOptions {
+  headerEffort?: string;
+  /** Saves a base64 image to disk and returns its absolute local file path for text-only Gem transport. */
+  saveBase64Image?: (mimeType: string, base64Data: string) => string | null;
+}
+
+function formatImagePlaceholder(
+  urlOrData: string,
+  mimeHint: string | undefined,
+  saveBase64Image?: CompileGatewayOptions["saveBase64Image"],
+): string {
+  const trimmed = urlOrData.trim();
+  const dataUriMatch = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(trimmed);
+  if (dataUriMatch) {
+    const mimeType = dataUriMatch[1]!.trim();
+    const base64 = dataUriMatch[2]!.trim();
+    const savedPath = saveBase64Image?.(mimeType, base64);
+    if (savedPath) {
+      return `[Attached image saved at ${savedPath} (${mimeType}). Gemini Web text transport cannot inspect raw pixels directly; use local or MCP tools on this path if needed.]`;
+    }
+    return `[Attached image (${mimeType})]`;
+  }
+  if (mimeHint && !trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+    const savedPath = saveBase64Image?.(mimeHint, trimmed);
+    if (savedPath) {
+      return `[Attached image saved at ${savedPath} (${mimeHint}). Gemini Web text transport cannot inspect raw pixels directly; use local or MCP tools on this path if needed.]`;
+    }
+    return `[Attached image (${mimeHint})]`;
+  }
+  return trimmed ? `[Attached image URL: ${trimmed}]` : "[Attached image]";
+}
+
+function stringifyContent(
+  content: unknown,
+  saveBase64Image?: CompileGatewayOptions["saveBase64Image"],
+): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -36,8 +71,34 @@ function stringifyContent(content: unknown): string {
       parts.push(obj.text);
     } else if (obj.type === "output_text" && typeof obj.text === "string") {
       parts.push(obj.text);
+    } else if (obj.type === "image_url") {
+      const img = obj.image_url;
+      const url =
+        typeof img === "string"
+          ? img
+          : img && typeof img === "object" && typeof (img as Record<string, unknown>).url === "string"
+            ? String((img as Record<string, unknown>).url)
+            : "";
+      parts.push(formatImagePlaceholder(url, undefined, saveBase64Image));
+    } else if (obj.type === "input_image") {
+      const url = typeof obj.image_url === "string" ? obj.image_url : "";
+      parts.push(formatImagePlaceholder(url, undefined, saveBase64Image));
+    } else if (obj.type === "image") {
+      const source =
+        obj.source && typeof obj.source === "object"
+          ? (obj.source as Record<string, unknown>)
+          : null;
+      if (source && typeof source.data === "string") {
+        const mime = typeof source.media_type === "string" ? source.media_type : "image/png";
+        parts.push(formatImagePlaceholder(source.data, mime, saveBase64Image));
+      } else if (typeof obj.data === "string") {
+        const mime = typeof obj.mimeType === "string" ? obj.mimeType : "image/png";
+        parts.push(formatImagePlaceholder(obj.data, mime, saveBase64Image));
+      } else {
+        parts.push("[Attached image]");
+      }
     } else if (obj.type === "tool_result") {
-      const inner = stringifyContent(obj.content);
+      const inner = stringifyContent(obj.content, saveBase64Image);
       parts.push(`[Tool result ${String(obj.tool_use_id ?? "")}]\n${inner}`);
     } else if (obj.type === "tool_use") {
       parts.push(
@@ -154,8 +215,12 @@ export function extractEffortFromBody(body: Record<string, unknown>, headerEffor
 
 export function compileOpenAiChatRequest(
   body: Record<string, unknown>,
-  headerEffort?: string,
+  effortOrOptions?: string | CompileGatewayOptions,
 ): CompiledGatewayRequest {
+  const opts: CompileGatewayOptions =
+    typeof effortOrOptions === "string"
+      ? { headerEffort: effortOrOptions }
+      : (effortOrOptions ?? {});
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = body.tool_choice === "none" ? [] : normalizeToolsList(body.tools);
   const nonce = tools.length > 0 ? randomBytes(4).toString("hex") : null;
@@ -170,7 +235,7 @@ export function compileOpenAiChatRequest(
     if (!raw || typeof raw !== "object") continue;
     const m = raw as Record<string, unknown>;
     const role = String(m.role ?? "user").trim().toLowerCase();
-    const text = stringifyContent(m.content);
+    const text = stringifyContent(m.content, opts.saveBase64Image);
 
     if (role === "system" || role === "developer") {
       if (text) sections.push(`[System]\n${text}`);
@@ -204,14 +269,18 @@ export function compileOpenAiChatRequest(
     prompt,
     toolNonce: nonce,
     allowedToolNames,
-    effort: extractEffortFromBody(body, headerEffort),
+    effort: extractEffortFromBody(body, opts.headerEffort),
   };
 }
 
 export function compileOpenAiResponsesRequest(
   body: Record<string, unknown>,
-  headerEffort?: string,
+  effortOrOptions?: string | CompileGatewayOptions,
 ): CompiledGatewayRequest {
+  const opts: CompileGatewayOptions =
+    typeof effortOrOptions === "string"
+      ? { headerEffort: effortOrOptions }
+      : (effortOrOptions ?? {});
   const tools = body.tool_choice === "none" ? [] : normalizeToolsList(body.tools);
   const nonce = tools.length > 0 ? randomBytes(4).toString("hex") : null;
   const allowedToolNames = new Set(tools.map((t) => t.name));
@@ -245,7 +314,7 @@ export function compileOpenAiResponsesRequest(
         sections.push(`[Tool Output (${String(obj.call_id ?? "")})]\n${outStr}`);
       } else {
         const role = String(obj.role ?? "user").toLowerCase();
-        const text = stringifyContent(obj.content);
+        const text = stringifyContent(obj.content, opts.saveBase64Image);
         if (!text) continue;
         const tag =
           role === "system" || role === "developer"
@@ -263,14 +332,18 @@ export function compileOpenAiResponsesRequest(
     prompt,
     toolNonce: nonce,
     allowedToolNames,
-    effort: extractEffortFromBody(body, headerEffort),
+    effort: extractEffortFromBody(body, opts.headerEffort),
   };
 }
 
 export function compileAnthropicMessagesRequest(
   body: Record<string, unknown>,
-  headerEffort?: string,
+  effortOrOptions?: string | CompileGatewayOptions,
 ): CompiledGatewayRequest {
+  const opts: CompileGatewayOptions =
+    typeof effortOrOptions === "string"
+      ? { headerEffort: effortOrOptions }
+      : (effortOrOptions ?? {});
   const tools = normalizeToolsList(body.tools);
   const nonce = tools.length > 0 ? randomBytes(4).toString("hex") : null;
   const allowedToolNames = new Set(tools.map((t) => t.name));
@@ -279,7 +352,7 @@ export function compileAnthropicMessagesRequest(
   if (nonce) {
     sections.push(buildToolSystemInstruction(tools, nonce, body.tool_choice));
   }
-  const sysText = stringifyContent(body.system);
+  const sysText = stringifyContent(body.system, opts.saveBase64Image);
   if (sysText) sections.push(`[System]\n${sysText}`);
 
   const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -287,7 +360,7 @@ export function compileAnthropicMessagesRequest(
     if (!raw || typeof raw !== "object") continue;
     const m = raw as Record<string, unknown>;
     const role = String(m.role ?? "user").toLowerCase();
-    const text = stringifyContent(m.content);
+    const text = stringifyContent(m.content, opts.saveBase64Image);
     if (text) {
       sections.push(`[${role === "assistant" ? "Assistant" : "User"}]\n${text}`);
     }
@@ -297,7 +370,7 @@ export function compileAnthropicMessagesRequest(
     prompt: sections.join("\n\n").trim() || "Hello",
     toolNonce: nonce,
     allowedToolNames,
-    effort: extractEffortFromBody(body, headerEffort),
+    effort: extractEffortFromBody(body, opts.headerEffort),
   };
 }
 

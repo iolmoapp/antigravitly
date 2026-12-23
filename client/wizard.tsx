@@ -612,6 +612,14 @@ export function ConnectionWizard({
                     >
                       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
                         <ActionButton
+                          label="Open Gemini in Browser"
+                          icon="ExternalLink"
+                          onPress={() => {
+                            void openExternalUrl("https://gemini.google.com/app");
+                          }}
+                          theme={theme}
+                        />
+                        <ActionButton
                           label="Retry Scan"
                           icon="RefreshCw"
                           onPress={() =>

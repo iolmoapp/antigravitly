@@ -1,4 +1,5 @@
 import {
+  openExternalUrl,
   type PluginComposerItemProps,
   useComposer,
   useRpc,
@@ -21,6 +22,7 @@ import {
 import {
   agyRefreshLoginRpc,
   agySetActiveAccountRpc,
+  agySyncAccountSwitchRpc,
   gatewaySelectAccountRpc,
   listAccountsRpc,
   PROVIDER_ID,
@@ -131,14 +133,23 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [defaultingId, setDefaultingId] = useState<string | null>(null);
   const triggerRef = useRef<View | null>(null);
+  const browserPollCleanupRef = useRef<(() => void) | null>(null);
 
   const fetchAccounts = useRpc(listAccountsRpc);
   const setDefaultWeb = useRpc(setDefaultAccountRpc);
   const setActiveAgy = useRpc(agySetActiveAccountRpc);
+  const syncAgyAccountSwitch = useRpc(agySyncAccountSwitchRpc);
   const selectGatewayAccount = useRpc(gatewaySelectAccountRpc);
   const reconnectWeb = useRpc(reconnectAccountRpc);
   const refreshWeb = useRpc(refreshAccountRpc);
   const refreshAgyLogin = useRpc(agyRefreshLoginRpc);
+
+  useEffect(() => {
+    return () => {
+      browserPollCleanupRef.current?.();
+      browserPollCleanupRef.current = null;
+    };
+  }, []);
 
   const accountsQuery = useQuery({
     queryKey: ["antigravitly", "accounts"],
@@ -193,15 +204,70 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     onSettled: () => setDefaultingId(null),
   });
 
+  const startBrowserReconnectPoll = useCallback(
+    (accountId: string, accountLabel: string) => {
+      browserPollCleanupRef.current?.();
+      let cancelled = false;
+      let inFlight = false;
+      const startedAt = Date.now();
+      const timer = setInterval(() => {
+        if (cancelled || inFlight) return;
+        if (Date.now() - startedAt > 120_000) {
+          clearInterval(timer);
+          return;
+        }
+        inFlight = true;
+        void reconnectWeb({ id: accountId, checkOnly: true })
+          .then((polled) => {
+            if (cancelled || !polled.reconnected) return;
+            cancelled = true;
+            clearInterval(timer);
+            void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+            void queryClient.invalidateQueries({
+              queryKey: ["antigravitly", "usage", accountId],
+            });
+            toast.show(`Reconnected Gemini login for ${accountLabel}.`, {
+              variant: "success",
+            });
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      }, 3000);
+      browserPollCleanupRef.current = () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
+    },
+    [queryClient, reconnectWeb, toast],
+  );
+
   const refreshLoginMutation = useMutation({
     mutationFn: async (account: AccountSummary) => {
       setRefreshingId(account.id);
       if (isGeminiWeb) {
-        const res =
-          account.source.kind === "browser"
-            ? await reconnectWeb({ id: account.id })
-            : await refreshWeb({ id: account.id });
-        return { kind: "gemini" as const, account: res.account };
+        if (account.source.kind === "browser") {
+          const res = await reconnectWeb({ id: account.id });
+          return { kind: "gemini" as const, res };
+        }
+        try {
+          const res = await refreshWeb({ id: account.id });
+          return {
+            kind: "gemini" as const,
+            res: {
+              account: res.account,
+              reconnected: true,
+              needsBrowserLogin: false,
+              loginUrl: null,
+              launchedBrowser: false,
+              reason: null,
+            },
+          };
+        } catch {
+          const res = await reconnectWeb({ id: account.id });
+          return { kind: "gemini" as const, res };
+        }
       }
       const res = await refreshAgyLogin({ accountId: account.id });
       return { kind: "antigravity" as const, account, res };
@@ -209,12 +275,35 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
       if (result.kind === "gemini") {
-        void queryClient.invalidateQueries({
-          queryKey: ["antigravitly", "usage", result.account.id],
-        });
-        toast.show(`Refreshed Gemini login for ${result.account.label}.`, {
-          variant: "success",
-        });
+        const { res } = result;
+        if (res.reconnected) {
+          void queryClient.invalidateQueries({
+            queryKey: ["antigravitly", "usage", res.account.id],
+          });
+          toast.show(`Refreshed Gemini login for ${res.account.label}.`, {
+            variant: "success",
+          });
+          return;
+        }
+        if (res.needsBrowserLogin && res.loginUrl) {
+          if (!res.launchedBrowser) {
+            void openExternalUrl(res.loginUrl);
+          }
+          if (res.account.source.kind === "browser") {
+            startBrowserReconnectPoll(res.account.id, res.account.label);
+            toast.show(
+              `Opened browser sign-in for ${res.account.email}. Waiting for sign-in to complete...`,
+              { variant: "info" },
+            );
+          } else {
+            toast.show(
+              `Opened browser sign-in for ${res.account.email}. Paste fresh cookies in Antigravitly Settings.`,
+              { variant: "info" },
+            );
+          }
+          return;
+        }
+        toast.error(res.reason || `Could not refresh login for ${res.account.label}.`);
       } else {
         void queryClient.invalidateQueries({
           queryKey: ["antigravitly", "agy-usage", result.account.id],
@@ -274,8 +363,8 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
       return { rows: list, selectedAccount: chosen };
     }
 
-    const agyAccounts = data.accounts.filter(
-      (acc) => acc.antigravity?.connected || acc.antigravity?.mode !== "unlinked",
+    const agyAccounts = data.accounts.filter((acc) =>
+      Boolean(acc.antigravity && (acc.antigravity.connected || acc.antigravity.mode !== "unlinked")),
     );
     if (agyAccounts.length === 0) {
       return { rows: [] as SwitcherRow[], selectedAccount: undefined };
@@ -380,6 +469,9 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
         await composer.setMetadata(metaPatch);
       } else {
         await composer.setMetadata(metaPatch);
+        if (composer.context === "agent" && switchingToDifferent) {
+          void syncAgyAccountSwitch({}).catch(() => {});
+        }
       }
       broadcastAccountSelection({
         kind: isAntigravity ? "antigravity" : "gemini-web",
@@ -567,9 +659,11 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     return (
       <>
         <Action title={currentSelected.label} icon="User" onPress={openPopoverFromTrigger} />
-        <Modal title={heading} open={open} onOpenChange={(next) => !next && closePopover()}>
-          <Modal.Content>{listContent}</Modal.Content>
-        </Modal>
+        {open ? (
+          <Modal title={heading} open={open} onOpenChange={(next) => !next && closePopover()}>
+            <Modal.Content>{listContent}</Modal.Content>
+          </Modal>
+        ) : null}
       </>
     );
   }

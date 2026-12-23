@@ -1,5 +1,5 @@
 import { access, chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, win32 } from "node:path";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
@@ -98,6 +98,31 @@ async function isRunnableFile(filePath: string, platform: NodeJS.Platform): Prom
   } catch {
     return false;
   }
+}
+
+/**
+ * Synchronously resolves an installed `gem` executable path for Paseo's static provider
+ * `command` declaration so Electron GUI daemons without `~/.local/bin` on PATH still resolve it.
+ */
+export function resolveGemCommandSync(
+  envOptions: Omit<GemDiscoveryEnv, "customBinaryPath"> = {
+    platform: process.platform,
+    homeDir: homedir(),
+    env: process.env,
+  },
+): [string, ...string[]] {
+  for (const candidate of getGemCandidatePaths({ ...envOptions, customBinaryPath: "" })) {
+    try {
+      const info = statSync(candidate.path);
+      if (!info.isFile()) continue;
+      if (envOptions.platform === "win32" || (info.mode & 0o111) !== 0) {
+        return [candidate.path];
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return ["gem"];
 }
 
 export async function resolveGemBinary(

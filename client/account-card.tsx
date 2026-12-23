@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   agyCancelLoginRpc,
@@ -152,6 +152,12 @@ export function AccountCard({
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [showCurlReconnect, setShowCurlReconnect] = useState(false);
   const [curlReconnectText, setCurlReconnectText] = useState("");
+  const [browserLoginState, setBrowserLoginState] = useState<{
+    loginUrl: string;
+    launchedBrowser: boolean;
+    reason: string | null;
+    startedAt: number;
+  } | null>(null);
   const [agyAuthUrl, setAgyAuthUrl] = useState<string | null>(
     account.antigravity?.pendingLoginUrl ?? null,
   );
@@ -225,15 +231,84 @@ export function AccountCard({
   });
 
   const reconnectMutation = useMutation({
-    mutationFn: () => reconnectAccount({ id: account.id }),
-    onSuccess: () => {
-      setCardError("");
-      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
-      toast.show(`Reconnected ${account.label}.`, { variant: "success" });
+    mutationFn: (opts?: { checkOnly?: boolean }) =>
+      reconnectAccount({ id: account.id, checkOnly: opts?.checkOnly }),
+    onSuccess: (res) => {
+      if (res.reconnected) {
+        setBrowserLoginState(null);
+        setShowCurlReconnect(false);
+        setCardError("");
+        void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
+        toast.show(`Reconnected ${account.label}.`, { variant: "success" });
+        onChanged();
+        return;
+      }
+      if (res.needsBrowserLogin && res.loginUrl) {
+        setCardError("");
+        if (!res.launchedBrowser) {
+          void openExternalUrl(res.loginUrl);
+        }
+        setBrowserLoginState({
+          loginUrl: res.loginUrl,
+          launchedBrowser: res.launchedBrowser,
+          reason: res.reason,
+          startedAt: Date.now(),
+        });
+        toast.show(
+          res.launchedBrowser
+            ? `Opened ${
+                account.source.kind === "browser" ? account.source.browserName : "your browser"
+              } to sign in as ${account.email}. Waiting for sign-in...`
+            : `Opened browser sign-in for ${account.email}. Return here once signed in.`,
+          { variant: "info" },
+        );
+        onChanged();
+        return;
+      }
+      setCardError(res.reason || "Could not reconnect this account.");
       onChanged();
     },
     onError: (err) => setCardError(cleanRpcError(err)),
   });
+
+  useEffect(() => {
+    if (account.connected && browserLoginState) {
+      setBrowserLoginState(null);
+    }
+  }, [account.connected, browserLoginState]);
+
+  useEffect(() => {
+    if (!browserLoginState || account.connected) return;
+    let cancelled = false;
+    let inFlight = false;
+    const startedAt = browserLoginState.startedAt;
+    const poll = () => {
+      if (cancelled || inFlight) return;
+      if (Date.now() - startedAt > 180_000) {
+        clearInterval(timer);
+        return;
+      }
+      inFlight = true;
+      void reconnectAccount({ id: account.id, checkOnly: true })
+        .then((res) => {
+          if (cancelled || !res.reconnected) return;
+          setBrowserLoginState(null);
+          setCardError("");
+          void queryClient.invalidateQueries({ queryKey: ["antigravitly", "usage", account.id] });
+          toast.show(`Reconnected ${account.label}.`, { variant: "success" });
+          onChanged();
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [browserLoginState, account.connected, account.id, account.label, onChanged, queryClient, reconnectAccount, toast]);
 
   const curlReconnectMutation = useMutation({
     mutationFn: () =>
@@ -782,7 +857,7 @@ export function AccountCard({
               setShowCurlReconnect((prev) => !prev);
               setCardError("");
             } else {
-              reconnectMutation.mutate();
+              reconnectMutation.mutate({});
             }
           }}
           theme={theme}
@@ -829,6 +904,74 @@ export function AccountCard({
         />
       </View>
 
+      {/* Inline Browser Login Fallback Panel */}
+      {browserLoginState && !account.connected ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 10,
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.accent,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+            Complete Browser Sign-In for {account.email}
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 19 }}>
+            {account.source.kind === "browser"
+              ? `Automatic cookie sync could not refresh this session (${browserLoginState.reason ?? "Google redirected to sign-in"}). Sign in to Gemini Web as ${account.email} in ${account.source.browserName} (${account.source.profileName}) — Antigravitly is checking automatically every few seconds and will reconnect as soon as sign-in completes.`
+              : `Sign in to Gemini Web as ${account.email} in your browser, then paste fresh Copy as cURL cookies below.`}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {account.source.kind === "browser" ? (
+              <ActionButton
+                label={reconnectMutation.isPending ? "Checking..." : "Complete Reconnect"}
+                icon="Check"
+                variant="primary"
+                disabled={reconnectMutation.isPending}
+                onPress={() => reconnectMutation.mutate({ checkOnly: true })}
+                theme={theme}
+              />
+            ) : null}
+            <ActionButton
+              label="Open Google Sign-In"
+              icon="ExternalLink"
+              variant={account.source.kind === "curl" ? "primary" : "secondary"}
+              onPress={() => {
+                void openExternalUrl(browserLoginState.loginUrl);
+              }}
+              theme={theme}
+            />
+            <ActionButton
+              label="Copy URL"
+              icon="Copy"
+              onPress={() => {
+                void copyText(browserLoginState.loginUrl)
+                  .then(() => toast.show("Copied Google Sign-In URL.", { variant: "success" }))
+                  .catch(() => toast.error("Clipboard unavailable."));
+              }}
+              theme={theme}
+            />
+            <ActionButton
+              label="Use Copy as cURL"
+              icon="KeyRound"
+              onPress={() => {
+                setBrowserLoginState(null);
+                setShowCurlReconnect(true);
+              }}
+              theme={theme}
+            />
+            <ActionButton
+              label="Cancel"
+              onPress={() => setBrowserLoginState(null)}
+              theme={theme}
+            />
+          </View>
+        </View>
+      ) : null}
+
       {/* Inline Reconnect via cURL panel */}
       {showCurlReconnect ? (
         <View
@@ -845,9 +988,21 @@ export function AccountCard({
             Reconnect {account.email} (Slot u/{account.source.slot}) via Copy as cURL
           </Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-            Paste a fresh Copy as cURL command or Cookie header from gemini.google.com while signed
-            in as {account.email}.
+            Sign in at gemini.google.com as {account.email}, then paste a fresh Copy as cURL
+            command or Cookie header below.
           </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <ActionButton
+              label="Open Gemini in Browser"
+              icon="ExternalLink"
+              onPress={() => {
+                void openExternalUrl(
+                  `https://accounts.google.com/AccountChooser?Email=${encodeURIComponent(account.email)}&continue=${encodeURIComponent("https://gemini.google.com/app")}`,
+                );
+              }}
+              theme={theme}
+            />
+          </View>
           <TextInput
             accessibilityLabel="Fresh Copy as cURL command"
             value={curlReconnectText}

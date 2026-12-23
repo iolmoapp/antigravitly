@@ -1,0 +1,761 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+  requireProviderCapabilities,
+  type ProviderContent,
+  type ProviderEvent,
+} from "@getpaseo/plugin/server/provider";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAccountManager, type AccountManagerDeps } from "../server/accounts";
+import {
+  createAntigravityManager,
+  isUsableNodeBinary,
+  resolveSystemNodeBin,
+} from "../server/antigravity";
+import {
+  buildGeminiBrowserLoginUrl,
+  getBrowserExecutableCandidates,
+} from "../server/browsers";
+import { AntigravitlyError } from "../server/errors";
+import { resolveGemCommandSync } from "../server/gem";
+import { checkCookieHealth } from "../server/gem/cookies";
+import type { GemSessionState } from "../server/gem/protocol";
+import {
+  compileAnthropicMessagesRequest,
+  compileOpenAiChatRequest,
+  compileOpenAiResponsesRequest,
+} from "../server/gem/tool-bridge";
+import {
+  createAntigravitlyProvider,
+  normalizeLegacyReplayMessageText,
+  serializeProviderContent,
+} from "../server/provider";
+import { createSettingsStore } from "../server/settings";
+
+const execFileAsync = promisify(execFile);
+
+const tempDirs: string[] = [];
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function fakeExtractCookies(cookie = "__Secure-1PSID=ok; SAPISID=ok") {
+  return vi.fn(async () => ({
+    cookie,
+    health: checkCookieHealth(cookie),
+  }));
+}
+
+function makeGemState(email: string, slot: string): GemSessionState {
+  return {
+    logged_in: true,
+    synced_at: new Date().toISOString(),
+    email,
+    authuser: slot,
+    bl: "boq_test",
+    api_key: "AIzaTest",
+    f_sid: "123456",
+    snlm0e: "SNlM0e_test",
+    server_token: "tok_test",
+    page_path: "/agent",
+    agent_supported: true,
+    account_locale: "en",
+    rpc_prefix: slot === "0" ? "/_/BardChatUi" : `/u/${slot}/_/BardChatUi`,
+    pa_host: "https://geminiweb-pa.clients6.google.com",
+    available_models: [
+      {
+        id: "abcdef0123456789",
+        title: "Neon",
+        description: "Gemini Neon",
+        mode_category: "MODE_CATEGORY_ULTRA",
+      },
+      {
+        id: "1234567890abcdef",
+        title: "Helium",
+        description: "Gemini Helium",
+        mode_category: "MODE_CATEGORY_PRO",
+      },
+    ],
+  };
+}
+
+// Mirrors Attachly's & Forkly's exact `\n\n` boundary parser to guarantee cross-plugin compatibility.
+const PROMPT_ATTACHMENT_BOUNDARY_RE =
+  /(?:^|\n\n)(?=Workspace file: |Quoted from (?:assistant message|user message|conversation)(?: \(@quote-\d+\))?:\n)/g;
+
+function extractLikeAttachlyAndForkly(
+  displayText: string,
+  providerPromptText: string,
+): string[] {
+  const clean = displayText.trim();
+  const full = providerPromptText.trim();
+  if (!full || full === clean) return [];
+  const suffix = clean ? (full.startsWith(`${clean}\n\n`) ? full.slice(clean.length + 2) : "") : full;
+  if (!suffix) return [];
+  const starts: number[] = [];
+  PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PROMPT_ATTACHMENT_BOUNDARY_RE.exec(suffix)) !== null) {
+    const start = m.index + m[0].length;
+    starts.push(start);
+    PROMPT_ATTACHMENT_BOUNDARY_RE.lastIndex = start + 1;
+  }
+  if (starts.length === 0 || starts[0] !== 0) return [];
+  return starts.map((s, idx) =>
+    suffix.slice(s, idx + 1 < starts.length ? starts[idx + 1]! - 2 : suffix.length).trim(),
+  );
+}
+
+describe("Node binary resolution & Antigravity wrap launcher", () => {
+  it("rejects Electron / Paseo Helper binaries and resolves a standalone node binary", () => {
+    expect(
+      isUsableNodeBinary(
+        "/Applications/Paseo.app/Contents/Frameworks/Paseo Helper (Plugin).app/Contents/MacOS/Paseo Helper (Plugin)",
+        "darwin",
+      ),
+    ).toBe(false);
+    expect(isUsableNodeBinary("/Applications/Electron.app/Contents/MacOS/Electron", "darwin")).toBe(
+      false,
+    );
+
+    const resolved = resolveSystemNodeBin({
+      execPath:
+        "/Applications/Paseo.app/Contents/Frameworks/Paseo Helper (Plugin).app/Contents/MacOS/Paseo Helper (Plugin)",
+    });
+    expect(resolved.toLowerCase()).not.toContain("paseo helper");
+    expect(resolved.toLowerCase()).not.toContain("electron");
+  });
+
+  it("agy-wrap-launcher merges auth, SKILLsly config, MCPsly mcp_config.json, and restores real HOME", async () => {
+    const root = await makeTempDir("antigravitly-wrap-");
+    const dataRoot = join(root, "data");
+    const realHome = join(root, "real-home");
+    const isolatedHome = join(root, "iso-home");
+    const authGeminiDir = join(isolatedHome, ".gemini");
+    const skillslyGeminiDir = join(root, "skillsly-gemini");
+    const mcpslyShadowDir = join(realHome, ".paseo", "plugin-data", "mcpsly", "shadow", "gemini", "config");
+    const mergedDir = join(root, "merged-gemini");
+
+    await mkdir(join(authGeminiDir, "antigravity-cli"), { recursive: true });
+    await writeFile(join(authGeminiDir, "antigravity-cli", "oauth_creds.json"), '{"account":"iso"}\n');
+    await mkdir(join(skillslyGeminiDir, "config", "skills", "demo"), { recursive: true });
+    await writeFile(join(skillslyGeminiDir, "config", "skills", "demo", "SKILL.md"), "# Demo skill\n");
+    await mkdir(mcpslyShadowDir, { recursive: true });
+    await writeFile(join(mcpslyShadowDir, "mcp_config.json"), '{"mcpServers":{}}\n');
+    // Enable mcpsly in a fake Paseo plugins config under realHome
+    await mkdir(join(realHome, ".paseo"), { recursive: true });
+    await writeFile(
+      join(realHome, ".paseo", "config.json"),
+      JSON.stringify({ plugins: { mcpsly: { enabled: true } } }),
+    );
+
+    const settingsStore = createSettingsStore(dataRoot);
+    const agyManager = createAntigravityManager(dataRoot, settingsStore);
+    const { nodeBin, wrapScript } = await agyManager.ensureAgyWrapLauncher();
+
+    expect(nodeBin.toLowerCase()).not.toContain("paseo helper");
+
+    // Fake `agy` command that dumps its resolved env + argv as JSON.
+    const fakeAgy = join(root, "agy");
+    await writeFile(
+      fakeAgy,
+      `#!/usr/bin/env node\nconsole.log(JSON.stringify({ argv: process.argv.slice(2), home: process.env.HOME, authToken: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE }));\n`,
+      { mode: 0o755 },
+    );
+    await chmod(fakeAgy, 0o755);
+
+    const { stdout } = await execFileAsync(
+      nodeBin,
+      [
+        wrapScript,
+        "--auth-gemini-dir",
+        authGeminiDir,
+        "--merged-dir",
+        mergedDir,
+        fakeAgy,
+        "acp",
+      ],
+      {
+        env: {
+          ...process.env,
+          HOME: isolatedHome,
+          USERPROFILE: isolatedHome,
+          PASEO_HOME: join(realHome, ".paseo"),
+          PASEO_AGY_REAL_HOME: realHome,
+          PASEO_AGY_GEMINI_DIR: skillslyGeminiDir,
+          AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        },
+      },
+    );
+
+    const report = JSON.parse(stdout.trim()) as {
+      argv: string[];
+      home: string;
+      authToken: string;
+    };
+
+    // Child process received real HOME (so git/ssh/gh/MCPs work) AND --gemini-dir pointing at mergedDir.
+    expect(report.home).toBe(realHome);
+    expect(report.authToken).toBe("1");
+    expect(report.argv).toEqual(["acp", "--gemini-dir", mergedDir]);
+
+    // Merged dir contains auth token, SKILLsly skills, and MCPsly shadow mcp_config.json.
+    const oauthContent = await readFile(join(mergedDir, "antigravity-cli", "oauth_creds.json"), "utf8");
+    expect(oauthContent).toContain('"iso"');
+    const skillContent = await readFile(join(mergedDir, "config", "skills", "demo", "SKILL.md"), "utf8");
+    expect(skillContent).toContain("Demo skill");
+    const mcpConfig = await readFile(join(mergedDir, "config", "mcp_config.json"), "utf8");
+    expect(JSON.parse(mcpConfig)).toEqual({ mcpServers: {} });
+  });
+});
+
+describe("prompt.image capability, local image materialization & Attachly/Forkly formatting", () => {
+  it("formats text + Workspace file + Quote with \\n\\n and omits image/file tags from displayText", () => {
+    const parts: ProviderContent[] = [
+      { type: "text", text: "Please inspect these files and screenshot" },
+      {
+        type: "text",
+        mimeType: "text/plain",
+        title: "provider.ts",
+        text: "Workspace file: server/provider.ts\nLines: 10-25",
+      },
+      {
+        type: "text",
+        mimeType: "text/plain",
+        title: "Quote #1",
+        text: "Quoted from assistant message (@quote-1):\nPrevious reasoning line",
+      },
+      {
+        type: "image",
+        mimeType: "image/png",
+        data: Buffer.from("fake-png").toString("base64"),
+      },
+      {
+        type: "uploaded_file",
+        id: "f1",
+        fileName: "notes.pdf",
+        mimeType: "application/pdf",
+        size: 1200,
+        path: "/tmp/notes.pdf",
+      },
+    ];
+
+    const savedImages = new Map([
+      [3, { path: "/tmp/attachments/turn-1-image-1.png", bytes: 8, mimeType: "image/png" }],
+    ]);
+
+    const { displayText, promptText } = serializeProviderContent(parts, savedImages);
+
+    // Clean `\n\n` separation matching Attachly & Forkly suffix parser, with NO trailing `[File: ...]` or `[Attached image]`
+    expect(displayText).toBe(
+      "Please inspect these files and screenshot\n\nWorkspace file: server/provider.ts\nLines: 10-25\n\nQuoted from assistant message (@quote-1):\nPrevious reasoning line",
+    );
+    expect(extractLikeAttachlyAndForkly("Please inspect these files and screenshot", displayText)).toEqual([
+      "Workspace file: server/provider.ts\nLines: 10-25",
+      "Quoted from assistant message (@quote-1):\nPrevious reasoning line",
+    ]);
+
+    // Model promptText carries exact local image path & uploaded file path + honest transport note
+    expect(promptText).toContain("/tmp/attachments/turn-1-image-1.png");
+    expect(promptText).toContain("/tmp/notes.pdf");
+    expect(promptText).toContain("does not directly ingest raw image bytes");
+  });
+
+  it("normalizes legacy single-newline persisted Gemini sessions on replay", () => {
+    const legacy =
+      "hello there\nWorkspace file: /Users/test/Desktop/plugins.rtf\nQuoted from assistant message (@quote-1):\nfoo bar";
+    const normalized = normalizeLegacyReplayMessageText(legacy);
+    expect(normalized).toBe(
+      "hello there\n\nWorkspace file: /Users/test/Desktop/plugins.rtf\n\nQuoted from assistant message (@quote-1):\nfoo bar",
+    );
+    expect(extractLikeAttachlyAndForkly("hello there", normalized)).toEqual([
+      "Workspace file: /Users/test/Desktop/plugins.rtf",
+      "Quoted from assistant message (@quote-1):\nfoo bar",
+    ]);
+  });
+
+  it("handles image-only prompts without losing display text or throwing capability errors", async () => {
+    const root = await makeTempDir("antigravitly-provider-");
+    const dataRoot = join(root, "data");
+    const sessionsDir = join(dataRoot, "sessions");
+    const settingsStore = createSettingsStore(dataRoot);
+    let capturedPrompt = "";
+
+    const fakeDeps: Partial<AccountManagerDeps> = {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("user@gmail.com", slot)),
+      streamGemTurn: vi.fn(async (opts) => {
+        capturedPrompt = opts.prompt;
+        opts.onTextDelta?.("Seen the path.", "Seen the path.");
+        return {
+          ok: true,
+          httpStatus: 200,
+          text: "Seen the path.",
+          thoughts: "",
+          conversationId: "c_12345678",
+          requestId: "r_12345678",
+          responseId: "rc_12345678",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.2,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    };
+
+    const accounts = createAccountManager(dataRoot, settingsStore, fakeDeps);
+    await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "user@gmail.com", slot: "0", label: "User" }],
+    });
+
+    const provider = createAntigravitlyProvider(accounts, settingsStore, sessionsDir);
+    const conn = await provider.registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.image", "session.configure", "session.persistence", "permission"],
+    });
+
+    // Paseo's own SDK capability check must accept a `session.prompt` with an `image` part without throwing!
+    expect(() =>
+      requireProviderCapabilities(conn.capabilities, {
+        type: "session.prompt",
+        sessionId: "sess-1",
+        prompt: {
+          clientMessageId: "cm-cap",
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+          },
+        },
+      }),
+    ).not.toThrow();
+
+    const events: ProviderEvent[] = [];
+    conn.onEvent((ev) => events.push(ev));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open",
+      sessionId: "sess-1",
+      config: {
+        cwd: root,
+        env: {},
+        mcpServers: {},
+        mode: "chat",
+        persist: true,
+        settings: {},
+      },
+      history: "skip",
+    });
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === "session.ready" && e.sessionId === "sess-1")).toBe(true);
+    });
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-1",
+      prompt: {
+        clientMessageId: "cm-1",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [
+            { type: "text", text: "What is in this screenshot?" },
+            {
+              type: "text",
+              mimeType: "text/plain",
+              title: "app.ts",
+              text: "Workspace file: src/app.ts",
+            },
+            {
+              type: "image",
+              mimeType: "image/png",
+              data: pngBytes.toString("base64"),
+            },
+          ],
+        },
+      },
+    });
+
+    // Wait for turn completion event.
+    await vi.waitFor(() => {
+      const turnEv = events.find(
+        (e) => e.type === "session.turn" && (e.state === "completed" || e.state === "failed"),
+      );
+      expect(turnEv).toMatchObject({ type: "session.turn", state: "completed" });
+    });
+
+    // Prompt sent to Gemini Web includes the materialized PNG path on disk and PNG magic bytes match.
+    const pathMatch = /Attached image saved at ([^\s(]+\.png)/.exec(capturedPrompt);
+    expect(pathMatch?.[1]).toBeTruthy();
+    const savedOnDisk = await readFile(pathMatch![1]!);
+    expect(savedOnDisk.equals(pngBytes)).toBe(true);
+
+    // Emitted user_message timeline item preserves clean `\n\n` Attachly delimiter without image noise.
+    const userItem = events.find(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    expect(userItem && userItem.type === "timeline.item" && userItem.item.type === "user_message").toBe(
+      true,
+    );
+    if (userItem && userItem.type === "timeline.item" && userItem.item.type === "user_message") {
+      expect(userItem.item.text).toBe("What is in this screenshot?\n\nWorkspace file: src/app.ts");
+    }
+
+    // Also verify replaying a legacy single-`\n` session file normalizes it to `\n\n` for Forkly/Attachly.
+    const legacyKey = randomUUID();
+    await writeFile(
+      join(sessionsDir, `${legacyKey}.json`),
+      JSON.stringify({
+        accountId: (await accounts.list()).accounts[0]!.id,
+        modelId: "abcdef0123456789",
+        mode: "chat",
+        effort: "high",
+        messages: [
+          {
+            id: "user:legacy-1",
+            role: "user",
+            text: "hi\nWorkspace file: /Users/test/Desktop/plugins.rtf",
+          },
+          {
+            id: "assistant:legacy-1",
+            role: "assistant",
+            text: "Hello!",
+          },
+        ],
+      }),
+    );
+
+    const replayEvents: ProviderEvent[] = [];
+    conn.onEvent((ev) => replayEvents.push(ev));
+    await conn.send({
+      type: "session.open",
+      requestId: "req-replay",
+      sessionId: "sess-replay",
+      persistence: { version: 1, data: legacyKey },
+      config: {
+        cwd: root,
+        env: {},
+        mcpServers: {},
+        mode: "chat",
+        persist: true,
+        settings: {},
+      },
+      history: "replay",
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        replayEvents.some((e) => e.type === "session.ready" && e.sessionId === "sess-replay"),
+      ).toBe(true);
+    });
+
+    const replayedUser = replayEvents.find(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.sessionId === "sess-replay" &&
+        e.item.type === "user_message",
+    );
+    expect(
+      replayedUser &&
+        replayedUser.type === "timeline.item" &&
+        replayedUser.item.type === "user_message"
+        ? replayedUser.item.text
+        : "",
+    ).toBe("hi\n\nWorkspace file: /Users/test/Desktop/plugins.rtf");
+
+    await conn.close();
+    await accounts.close();
+  });
+
+  it("compiles image blocks into local file paths for OpenAI Chat, OpenAI Responses, and Anthropic gateways", () => {
+    const saved: string[] = [];
+    const saveBase64Image = (mimeType: string, b64: string) => {
+      const p = `/tmp/gw-img-${saved.length + 1}.${mimeType.split("/")[1] ?? "png"}`;
+      saved.push(`${p}:${b64.length}`);
+      return p;
+    };
+
+    const sampleB64 = Buffer.from("img-data").toString("base64");
+
+    const chat = compileOpenAiChatRequest(
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Check screenshot" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${sampleB64}` } },
+            ],
+          },
+        ],
+      },
+      { saveBase64Image },
+    );
+    expect(chat.prompt).toContain("/tmp/gw-img-1.png");
+
+    const resp = compileOpenAiResponsesRequest(
+      {
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "Check input_image" },
+              { type: "input_image", image_url: `data:image/jpeg;base64,${sampleB64}` },
+            ],
+          },
+        ],
+      },
+      { saveBase64Image },
+    );
+    expect(resp.prompt).toContain("/tmp/gw-img-2.jpeg");
+
+    const anth = compileAnthropicMessagesRequest(
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Check anthropic image" },
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/webp", data: sampleB64 },
+              },
+            ],
+          },
+        ],
+      },
+      { saveBase64Image },
+    );
+    expect(anth.prompt).toContain("/tmp/gw-img-3.webp");
+  });
+});
+
+describe("Reconnect browser-login fallback, slot-shift recovery & strict account isolation", () => {
+  it("builds AccountChooser login URL and platform browser executable candidates", () => {
+    expect(buildGeminiBrowserLoginUrl("info.adsvantedge@gmail.com")).toBe(
+      "https://accounts.google.com/AccountChooser?Email=info.adsvantedge%40gmail.com&continue=https%3A%2F%2Fgemini.google.com%2Fapp",
+    );
+    expect(buildGeminiBrowserLoginUrl("   ")).toBe("https://gemini.google.com/app");
+
+    const macChrome = getBrowserExecutableCandidates("chrome", {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      env: {},
+    });
+    expect(macChrome[0]).toBe("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+
+    const linuxChrome = getBrowserExecutableCandidates("chrome", {
+      platform: "linux",
+      homeDir: "/home/alice",
+      env: {},
+    });
+    expect(linuxChrome).toContain("/usr/bin/google-chrome-stable");
+  });
+
+  it("launches browser login fallback when automatic reconnect fails, then completes on checkOnly poll", async () => {
+    const root = await makeTempDir("antigravitly-reconnect-");
+    const settingsStore = createSettingsStore(root);
+    let sessionAlive = true;
+
+    const launchMock = vi.fn(async () => true);
+    const deps: Partial<AccountManagerDeps> = {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => {
+        if (!sessionAlive) {
+          throw new AntigravitlyError(
+            "SESSION_EXPIRED",
+            "Gemini Web redirected to sign-in. Refresh or reconnect this Google account.",
+          );
+        }
+        return makeGemState("info.adsvantedge@gmail.com", slot);
+      }),
+      probeSignedInSlots: vi.fn(async () =>
+        sessionAlive
+          ? [
+              {
+                email: "info.adsvantedge@gmail.com",
+                canonicalEmail: "infoadsvantedge@gmail.com",
+                slot: "3",
+              },
+            ]
+          : [],
+      ),
+      rotateGoogleCookies: vi.fn(async (cookie) => ({
+        ok: true,
+        status: 200,
+        cookie,
+        changed: false,
+      })),
+      discoverInstalledBrowsers: vi.fn(async () => []),
+      launchBrowserProfileUrl: launchMock,
+    };
+
+    const accounts = createAccountManager(root, settingsStore, deps);
+    const [connected] = await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "info.adsvantedge@gmail.com", slot: "3", label: "info.adsvantedge" }],
+    });
+
+    // Simulate expired Google session where Chrome redirects to sign-in.
+    sessionAlive = false;
+    const failed = await accounts.reconnect(connected!.id);
+    expect(failed.reconnected).toBe(false);
+    expect(failed.needsBrowserLogin).toBe(true);
+    expect(failed.launchedBrowser).toBe(true);
+    expect(failed.loginUrl).toBe(buildGeminiBrowserLoginUrl("info.adsvantedge@gmail.com"));
+    expect(failed.account.health).toBe("expired");
+    expect(launchMock).toHaveBeenCalledTimes(1);
+    expect(launchMock).toHaveBeenCalledWith(
+      "chrome",
+      "Default",
+      buildGeminiBrowserLoginUrl("info.adsvantedge@gmail.com"),
+    );
+
+    // Polling with checkOnly: true MUST NOT re-launch the browser while still expired.
+    const stillExpired = await accounts.reconnect(connected!.id, { checkOnly: true });
+    expect(stillExpired.reconnected).toBe(false);
+    expect(stillExpired.needsBrowserLogin).toBe(true);
+    expect(stillExpired.launchedBrowser).toBe(false);
+    expect(launchMock).toHaveBeenCalledTimes(1);
+
+    // User finishes browser sign-in -> next checkOnly poll reconnects automatically!
+    sessionAlive = true;
+    const recovered = await accounts.reconnect(connected!.id, { checkOnly: true });
+    expect(recovered.reconnected).toBe(true);
+    expect(recovered.needsBrowserLogin).toBe(false);
+    expect(recovered.loginUrl).toBeNull();
+    expect(recovered.account.connected).toBe(true);
+
+    await accounts.close();
+  });
+
+  it("auto-recovers when a Google account shifts authuser slot (e.g. u/3 -> u/1)", async () => {
+    const root = await makeTempDir("antigravitly-slotshift-");
+    const settingsStore = createSettingsStore(root);
+    let currentSlot = "3";
+
+    const deps: Partial<AccountManagerDeps> = {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => {
+        if (slot !== currentSlot) {
+          throw new AntigravitlyError("SESSION_EXPIRED", "Redirected on old slot");
+        }
+        return makeGemState("shift.test@gmail.com", slot);
+      }),
+      probeSignedInSlots: vi.fn(async () => [
+        {
+          email: "shift.test@gmail.com",
+          canonicalEmail: "shifttest@gmail.com",
+          slot: currentSlot,
+        },
+      ]),
+      rotateGoogleCookies: vi.fn(async (cookie) => ({
+        ok: true,
+        status: 200,
+        cookie,
+        changed: false,
+      })),
+      discoverInstalledBrowsers: vi.fn(async () => []),
+      launchBrowserProfileUrl: vi.fn(async () => false),
+    };
+
+    const accounts = createAccountManager(root, settingsStore, deps);
+    const [acc] = await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "shift.test@gmail.com", slot: "3" }],
+    });
+    expect(acc!.source.slot).toBe("3");
+
+    // Account shifted to slot u/1 in Chrome.
+    currentSlot = "1";
+    const reconnected = await accounts.reconnect(acc!.id);
+    expect(reconnected.reconnected).toBe(true);
+    expect(reconnected.needsBrowserLogin).toBe(false);
+    expect(reconnected.account.source.slot).toBe("1");
+
+    await accounts.close();
+  });
+
+  it("strict credential lookup never falls back to another Google account when target is expired", async () => {
+    const root = await makeTempDir("antigravitly-strict-");
+    const settingsStore = createSettingsStore(root);
+
+    const deps: Partial<AccountManagerDeps> = {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) =>
+        makeGemState(slot === "0" ? "first@gmail.com" : "second@gmail.com", slot),
+      ),
+    };
+
+    const accounts = createAccountManager(root, settingsStore, deps);
+    const [first, second] = await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [
+        { email: "first@gmail.com", slot: "0" },
+        { email: "second@gmail.com", slot: "1" },
+      ],
+    });
+
+    await accounts.disconnect(first!.id);
+
+    // Non-strict falls back to second connected account.
+    const nonStrict = await accounts.getAccountCredentials(first!.id);
+    expect(nonStrict?.accountId).toBe(second!.id);
+
+    // Strict returns null instead of leaking/billing the wrong Google account!
+    const strict = await accounts.getAccountCredentials(first!.id, { strict: true });
+    expect(strict).toBeNull();
+
+    await accounts.close();
+  });
+
+  it("resolveGemCommandSync resolves an existing executable under ~/.local/bin", async () => {
+    const fakeHome = await makeTempDir("antigravitly-gem-cmd-");
+    const binDir = join(fakeHome, ".local", "bin");
+    const gemPath = join(binDir, "gem");
+    await mkdir(binDir, { recursive: true });
+    await writeFile(gemPath, "#!/bin/sh\necho gem\n", { mode: 0o755 });
+    await chmod(gemPath, 0o755);
+
+    const cmd = resolveGemCommandSync({
+      platform: "darwin",
+      homeDir: fakeHome,
+      env: {},
+    });
+    expect(cmd).toEqual([gemPath]);
+    expect((await stat(gemPath)).isFile()).toBe(true);
+    expect(await realpath(gemPath)).toBeTruthy();
+  });
+});

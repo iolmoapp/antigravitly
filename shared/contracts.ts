@@ -488,8 +488,18 @@ export const refreshAccountRpc = defineRpc({
 
 export const reconnectAccountRpc = defineRpc({
   name: "accounts.reconnect",
-  input: z.object({ id: accountIdSchema }),
-  output: z.object({ account: accountSummarySchema }),
+  input: z.object({
+    id: accountIdSchema,
+    checkOnly: z.boolean().optional(),
+  }),
+  output: z.object({
+    account: accountSummarySchema,
+    reconnected: z.boolean(),
+    needsBrowserLogin: z.boolean(),
+    loginUrl: z.string().url().nullable(),
+    launchedBrowser: z.boolean(),
+    reason: z.string().nullable(),
+  }),
 });
 
 export const setDefaultAccountRpc = defineRpc({
@@ -591,6 +601,14 @@ export const agyRefreshLoginRpc = defineRpc({
     connected: z.boolean(),
     signedInEmail: z.string().nullable(),
     usage: antigravityUsageSchema.nullable(),
+  }),
+});
+
+export const agySyncAccountSwitchRpc = defineRpc({
+  name: "agy.sync-account-switch",
+  input: z.object({}),
+  output: z.object({
+    reloadedCount: z.number().int().nonnegative(),
   }),
 });
 

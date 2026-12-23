@@ -1,7 +1,7 @@
 {
   "name": "antigravitly",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Multi-account Google Antigravity & Gemini Web harness for Paseo powered by Gem, with live per-account quotas, native local tools, and Codex/Pi/OpenCode gateway sync.",
   "license": "MIT",
   "author": "Olmo Pallaroni",

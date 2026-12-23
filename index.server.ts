@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   agyCancelLoginRpc,
@@ -8,6 +8,7 @@ import {
   agyRefreshLoginRpc,
   agySetActiveAccountRpc,
   agyStartLoginRpc,
+  agySyncAccountSwitchRpc,
   agyUsageRpc,
   clearSessionHistoryRpc,
   connectBrowserAccountsRpc,
@@ -91,6 +92,7 @@ export default function contribute(server: PluginServerContext) {
   );
   const extraAgyUsageSource = createExtraAntigravityUsageSource(accounts, antigravity);
   const activeAgyAccountByAgentId = new Map<string, string>();
+  const pendingAgyReloadAgentIds = new Set<string>();
 
   server.registerProvider(provider.registration);
   server.registerUsageSource(geminiWebUsageSource);
@@ -169,6 +171,7 @@ export default function contribute(server: PluginServerContext) {
     }
 
     if (request.provider !== "antigravity") return;
+    pendingAgyReloadAgentIds.delete(request.agentId);
     const sessionRequestedId =
       typeof request.metadata?.["antigravitly.agyAccountId"] === "string"
         ? request.metadata["antigravitly.agyAccountId"].trim()
@@ -190,6 +193,7 @@ export default function contribute(server: PluginServerContext) {
     const isolatedHome = await antigravity.getIsolatedHomeIfActive(match.id);
     if (!isolatedHome) return;
 
+    const realHome = homedir();
     const isolatedGeminiDir = join(isolatedHome, ".gemini");
     // If SKILLsly or MCPsly already configured a `--gemini-dir` shadow before this hook ran,
     // merge their `config/` with this isolated account's `antigravity-cli` OAuth token.
@@ -204,10 +208,21 @@ export default function contribute(server: PluginServerContext) {
     const extraEnv: Record<string, string> = {
       HOME: isolatedHome,
       USERPROFILE: isolatedHome,
-      PASEO_AGY_REAL_HOME: homedir(),
+      PASEO_AGY_REAL_HOME: realHome,
       PASEO_AGY_AUTH_GEMINI_DIR: isolatedGeminiDir,
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     };
+
+    // Ensure sibling wrappers (SKILLsly / MCPsly) still locate `~/.local/bin/agy` on PATH even
+    // while `HOME` in `request.env` points at `isolatedHome` for Paseo's usage tracking.
+    if (process.platform !== "win32") {
+      const localBin = join(realHome, ".local", "bin");
+      const existingPath = request.env?.PATH ?? process.env.PATH ?? "";
+      const segments = existingPath.split(delimiter).filter(Boolean);
+      if (!segments.includes(localBin)) {
+        extraEnv.PATH = [localBin, ...segments].join(delimiter);
+      }
+    }
 
     if (existingGeminiDir) {
       const mergedGemini = await antigravity
@@ -284,6 +299,26 @@ export default function contribute(server: PluginServerContext) {
   const removeTurnAfterHook = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome }, { paseo }) => {
+      if (agent.provider === "antigravity" && pendingAgyReloadAgentIds.delete(agent.id)) {
+        if (outcome.kind === "completed") {
+          const metaId =
+            typeof agent.metadata?.["antigravitly.agyAccountId"] === "string"
+              ? agent.metadata["antigravitly.agyAccountId"].trim()
+              : "";
+          const executedId =
+            activeAgyAccountByAgentId.get(agent.id) ||
+            (await resolveEffectiveAgyAccountId(metaId));
+          if (executedId) {
+            await paseo.agents
+              .ref(agent.id)
+              .setMetadata({ "antigravitly.lastTurnAccountId": executedId })
+              .catch(() => {});
+          }
+        }
+        await paseo.agents.ref(agent.id).reload().catch(() => {});
+        return;
+      }
+
       if (outcome.kind !== "completed") return;
       if (agent.provider === PROVIDER_ID) {
         const metaId =
@@ -342,6 +377,7 @@ export default function contribute(server: PluginServerContext) {
 
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
     activeAgyAccountByAgentId.delete(agent.id);
+    pendingAgyReloadAgentIds.delete(agent.id);
     provider.clearAgentAccountId(agent.id);
   });
 
@@ -456,16 +492,20 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(connectBrowserAccountsRpc, async (input) => {
+  server.handle(connectBrowserAccountsRpc, async (input, { paseo }) => {
     const connected = await accounts.connectBrowserAccounts(input);
     const hydrated = await Promise.all(connected.map(hydrateAccountWithAgy));
+    void ensureGatewayAutoStarted().catch(() => {});
+    void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
     return { accounts: hydrated };
   });
 
   server.handle(inspectCurlRpc, ({ rawInput }) => accounts.inspectCurl(rawInput));
 
-  server.handle(importCurlAccountRpc, async (input) => {
+  server.handle(importCurlAccountRpc, async (input, { paseo }) => {
     const account = await accounts.importCurlAccount(input);
+    void ensureGatewayAutoStarted().catch(() => {});
+    void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
     return { account: await hydrateAccountWithAgy(account) };
   });
 
@@ -474,9 +514,14 @@ export default function contribute(server: PluginServerContext) {
     return { account: await hydrateAccountWithAgy(account) };
   });
 
-  server.handle(reconnectAccountRpc, async ({ id }) => {
-    const account = await accounts.reconnect(id);
-    return { account: await hydrateAccountWithAgy(account) };
+  server.handle(reconnectAccountRpc, async ({ id, checkOnly }, { paseo }) => {
+    const result = await accounts.reconnect(id, { checkOnly });
+    const hydrated = await hydrateAccountWithAgy(result.account);
+    if (result.reconnected) {
+      void ensureGatewayAutoStarted().catch(() => {});
+      void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
+    }
+    return { ...result, account: hydrated };
   });
 
   server.handle(setDefaultAccountRpc, async ({ id }) => {
@@ -547,6 +592,32 @@ export default function contribute(server: PluginServerContext) {
     return antigravity.refreshLogin(account);
   });
 
+  server.handle(agySyncAccountSwitchRpc, async (_input, { paseo }) => {
+    const listRes = await paseo.agents.list({ scope: "active" }).catch(() => null);
+    const agyAgents = (listRes?.entries ?? [])
+      .map((entry) => entry.agent)
+      .filter((a) => a.provider === "antigravity" && a.status !== "closed");
+    let reloadedCount = 0;
+    for (const agent of agyAgents) {
+      const requestedId =
+        typeof agent.metadata?.["antigravitly.agyAccountId"] === "string"
+          ? agent.metadata["antigravitly.agyAccountId"].trim()
+          : "";
+      const desiredId = await resolveEffectiveAgyAccountId(requestedId);
+      const runningId = activeAgyAccountByAgentId.get(agent.id) ?? null;
+      if (!desiredId) continue;
+      const needsReload = runningId !== null ? runningId !== desiredId : Boolean(requestedId);
+      if (!needsReload) continue;
+      if (agent.status === "running") {
+        pendingAgyReloadAgentIds.add(agent.id);
+      } else {
+        await paseo.agents.ref(agent.id).reload().catch(() => {});
+        reloadedCount += 1;
+      }
+    }
+    return { reloadedCount };
+  });
+
   server.handle(clearSessionHistoryRpc, async () => {
     const clearedCount = await provider.clearHistory();
     return { clearedCount };
@@ -608,6 +679,7 @@ export default function contribute(server: PluginServerContext) {
     removeArchiveHook();
     stopAccountWatch();
     activeAgyAccountByAgentId.clear();
+    pendingAgyReloadAgentIds.clear();
     await Promise.allSettled([
       antigravity.close(),
       gateway.close(),

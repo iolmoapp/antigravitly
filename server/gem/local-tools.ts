@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
@@ -199,8 +199,18 @@ async function execShell(
 ): Promise<{ exitCode: number | null; output: string; timedOut: boolean }> {
   return new Promise((resolvePromise) => {
     const isWin = process.platform === "win32";
-    const shell = isWin ? process.env.COMSPEC || "cmd.exe" : "/bin/zsh";
-    const shellArgs = isWin ? ["/d", "/s", "/c", command] : ["-lc", command];
+    const shell = isWin
+      ? process.env.COMSPEC || "cmd.exe"
+      : existsSync("/bin/zsh")
+        ? "/bin/zsh"
+        : existsSync("/bin/bash")
+          ? "/bin/bash"
+          : "/bin/sh";
+    const shellArgs = isWin
+      ? ["/d", "/s", "/c", command]
+      : shell.endsWith("/sh")
+        ? ["-c", command]
+        : ["-lc", command];
     const child = spawn(shell, shellArgs, {
       cwd,
       env: process.env,

@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { join } from "node:path";
 import type { GatewayModelInfo } from "../../shared/contracts";
 import { AntigravitlyError } from "../errors";
 import type { GemSessionState } from "./protocol";
@@ -25,6 +27,7 @@ export interface GemGatewayServerOptions {
   host: string;
   port: number;
   apiKey: string;
+  attachmentsDir?: string;
   getCredentials: () => Promise<GemGatewayCredentials | null>;
   getModels: () => Promise<GatewayModelInfo[]>;
   onRecoverSession?: (accountId: string) => Promise<GemGatewayCredentials | null>;
@@ -82,6 +85,29 @@ export function createNativeGemGatewayServer(options: GemGatewayServerOptions) {
   let activePort = options.port;
   let activeApiKey = options.apiKey;
 
+  const saveBase64Image = (mimeType: string, base64Data: string): string | null => {
+    if (!options.attachmentsDir) return null;
+    try {
+      const extMap: Record<string, string> = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+      };
+      const ext = extMap[mimeType.split(";")[0]?.trim().toLowerCase() ?? ""] ?? "png";
+      mkdirSync(options.attachmentsDir, { recursive: true, mode: 0o700 });
+      const filePath = join(
+        options.attachmentsDir,
+        `gw-${Date.now()}-${randomBytes(4).toString("hex")}.${ext}`,
+      );
+      writeFileSync(filePath, Buffer.from(base64Data, "base64"), { mode: 0o600 });
+      return filePath;
+    } catch {
+      return null;
+    }
+  };
+
   async function executeWithAutoRecovery<T>(
     run: (creds: GemGatewayCredentials) => Promise<T>,
   ): Promise<T> {
@@ -129,7 +155,7 @@ export function createNativeGemGatewayServer(options: GemGatewayServerOptions) {
     const featureMode =
       headerFeature === "remy" || headerFeature === "chat" ? headerFeature : "auto";
 
-    const compiled = compileOpenAiChatRequest(body, headerEffort);
+    const compiled = compileOpenAiChatRequest(body, { headerEffort, saveBase64Image });
     const completionId = `chatcmpl_${randomBytes(12).toString("hex")}`;
     const created = Math.floor(Date.now() / 1000);
     const abort = new AbortController();
@@ -356,7 +382,7 @@ export function createNativeGemGatewayServer(options: GemGatewayServerOptions) {
       : typeof req.headers["x-agx-effort"] === "string"
         ? req.headers["x-agx-effort"]
         : undefined;
-    const compiled = compileOpenAiResponsesRequest(body, headerEffort);
+    const compiled = compileOpenAiResponsesRequest(body, { headerEffort, saveBase64Image });
     const responseId = `resp_${randomBytes(12).toString("hex")}`;
     const msgItemId = `msg_${randomBytes(10).toString("hex")}`;
     const createdAt = Math.floor(Date.now() / 1000);
@@ -690,7 +716,7 @@ export function createNativeGemGatewayServer(options: GemGatewayServerOptions) {
     body: Record<string, unknown>,
   ): Promise<void> {
     const rawModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "gemini-auto";
-    const compiled = compileAnthropicMessagesRequest(body);
+    const compiled = compileAnthropicMessagesRequest(body, { saveBase64Image });
     const abort = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) abort.abort();

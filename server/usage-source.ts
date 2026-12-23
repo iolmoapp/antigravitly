@@ -242,8 +242,14 @@ export function createExtraAntigravityUsageSource(
         input: { accountId: string };
       }> = [];
 
-      for (const account of all) {
-        const link = await antigravity.resolveLinkForAccount(account);
+      const links = await Promise.all(
+        all.map(async (account) => ({
+          account,
+          link: await antigravity.resolveLinkForAccount(account),
+        })),
+      );
+
+      for (const { account, link } of links) {
         // Only publish isolated additional accounts here; the host system account is
         // already rendered by Paseo's built-in Antigravity usage source.
         if (link.mode !== "isolated" || !link.connected) continue;

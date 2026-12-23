@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { access, readdir, readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
@@ -395,4 +396,156 @@ function pickNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Builds the Google AccountChooser URL targeting Gemini Web for a specific email address so
+ * completing sign-in refreshes both `.google.com` SIDs and `gemini.google.com` OSID cookies.
+ */
+export function buildGeminiBrowserLoginUrl(email: string): string {
+  const cleanEmail = email.trim();
+  const continueUrl = "https://gemini.google.com/app";
+  if (!cleanEmail) return continueUrl;
+  return `https://accounts.google.com/AccountChooser?Email=${encodeURIComponent(cleanEmail)}&continue=${encodeURIComponent(continueUrl)}`;
+}
+
+/**
+ * Returns candidate executable paths for launching a specific Chromium browser binary directly
+ * with `--profile-directory=<profileDir>`. Pure function for deterministic testing.
+ */
+export function getBrowserExecutableCandidates(
+  browser: BrowserId,
+  options: BrowserDiscoveryEnv = {
+    platform: process.platform,
+    homeDir: homedir(),
+    env: process.env,
+  },
+): string[] {
+  const { platform, homeDir, env } = options;
+
+  if (platform === "darwin") {
+    const appMap: Record<BrowserId, [appName: string, execName: string]> = {
+      chrome: ["Google Chrome.app", "Google Chrome"],
+      canary: ["Google Chrome Canary.app", "Google Chrome Canary"],
+      brave: ["Brave Browser.app", "Brave Browser"],
+      arc: ["Arc.app", "Arc"],
+      edge: ["Microsoft Edge.app", "Microsoft Edge"],
+      chromium: ["Chromium.app", "Chromium"],
+      vivaldi: ["Vivaldi.app", "Vivaldi"],
+    };
+    const [appName, execName] = appMap[browser];
+    return [
+      joinForPlatform(platform, "/Applications", appName, "Contents", "MacOS", execName),
+      joinForPlatform(platform, homeDir, "Applications", appName, "Contents", "MacOS", execName),
+    ];
+  }
+
+  if (platform === "linux") {
+    const linuxMap: Record<BrowserId, string[]> = {
+      chrome: ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/local/bin/google-chrome"],
+      chromium: ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"],
+      brave: ["/usr/bin/brave-browser", "/usr/bin/brave-browser-stable", "/snap/bin/brave"],
+      edge: ["/usr/bin/microsoft-edge-stable", "/usr/bin/microsoft-edge"],
+      vivaldi: ["/usr/bin/vivaldi-stable", "/usr/bin/vivaldi"],
+      canary: [],
+      arc: [],
+    };
+    return linuxMap[browser];
+  }
+
+  if (platform === "win32") {
+    const roots = [
+      env.PROGRAMFILES?.trim(),
+      env["PROGRAMFILES(X86)"]?.trim(),
+      env.LOCALAPPDATA?.trim() || joinForPlatform(platform, homeDir, "AppData", "Local"),
+    ].filter((value): value is string => Boolean(value));
+
+    const relMap: Record<BrowserId, string[]> = {
+      chrome: ["Google", "Chrome", "Application", "chrome.exe"],
+      canary: ["Google", "Chrome SxS", "Application", "chrome.exe"],
+      brave: ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+      edge: ["Microsoft", "Edge", "Application", "msedge.exe"],
+      chromium: ["Chromium", "Application", "chrome.exe"],
+      vivaldi: ["Vivaldi", "Application", "vivaldi.exe"],
+      arc: [],
+    };
+    const rel = relMap[browser];
+    if (rel.length === 0) return [];
+    return roots.map((root) => joinForPlatform(platform, root, ...rel));
+  }
+
+  return [];
+}
+
+/**
+ * Launches the bound Chromium browser directly into the account's profile at `url` so the user
+ * can refresh Google Sign-In in the exact profile Antigravitly reads cookies from.
+ * Returns `true` if the executable spawned, or `false` so callers can fall back to `openExternalUrl`.
+ */
+export async function launchBrowserProfileUrl(
+  browser: BrowserId,
+  profileDir: string,
+  url: string,
+  options?: BrowserDiscoveryEnv,
+): Promise<boolean> {
+  if (!PROFILE_DIR_PATTERN.test(profileDir)) return false;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsedUrl.protocol !== "https:") return false;
+
+  const envOpts: BrowserDiscoveryEnv = options ?? {
+    platform: process.platform,
+    homeDir: homedir(),
+    env: process.env,
+  };
+  const mode = envOpts.platform === "win32" ? constants.F_OK : constants.X_OK;
+  const candidates = getBrowserExecutableCandidates(browser, envOpts);
+
+  let resolvedBin: string | null = null;
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, mode);
+      resolvedBin = candidate;
+      break;
+    } catch {
+      // Try next executable candidate.
+    }
+  }
+  if (!resolvedBin) return false;
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+
+    try {
+      const child = spawn(resolvedBin, [`--profile-directory=${profileDir}`, parsedUrl.toString()], {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.once("error", () => finish(false));
+      child.once("spawn", () => {
+        child.unref();
+        finish(true);
+      });
+      const fallback = setTimeout(() => {
+        try {
+          child.unref();
+        } catch {
+          // Ignore unref failures.
+        }
+        finish(true);
+      }, 250);
+      (fallback as unknown as { unref?: () => void }).unref?.();
+    } catch {
+      finish(false);
+    }
+  });
 }

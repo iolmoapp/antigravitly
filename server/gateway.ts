@@ -154,7 +154,32 @@ export function createGatewayManager(
   }
 
   async function resolveActiveCredentials(): Promise<GemGatewayCredentials | null> {
-    const creds = await accounts.getAccountCredentials(boundAccountId);
+    if (boundAccountId) {
+      const strictCreds = await accounts.getAccountCredentials(boundAccountId, { strict: true });
+      if (strictCreds) {
+        boundAccountId = strictCreds.accountId;
+        boundAccountEmail = strictCreds.email;
+        return strictCreds;
+      }
+      // If the pinned account still exists (e.g. expired), try silent recovery rather than silently billing another account.
+      const { accounts: all } = await accounts.list();
+      const pinned = all.find((a) => a.id === boundAccountId);
+      if (pinned && pinned.health !== "disconnected") {
+        if (pinned.source.kind === "browser" && (await accounts.autoRecoverBrowserAccount(pinned.id))) {
+          const recovered = await accounts.getAccountCredentials(pinned.id, { strict: true });
+          if (recovered) {
+            boundAccountId = recovered.accountId;
+            boundAccountEmail = recovered.email;
+            return recovered;
+          }
+        }
+        return null;
+      }
+      boundAccountId = null;
+      boundAccountEmail = null;
+    }
+
+    const creds = await accounts.getAccountCredentials(null);
     if (!creds) {
       boundAccountId = null;
       boundAccountEmail = null;
@@ -169,12 +194,13 @@ export function createGatewayManager(
     host: DEFAULT_GATEWAY_HOST,
     port: DEFAULT_GATEWAY_PORT,
     apiKey: "",
+    attachmentsDir: join(dataRoot, "attachments", "gateway"),
     getCredentials: resolveActiveCredentials,
     getModels: getAccessibleAccountModels,
     onRecoverSession: async (accountId) => {
       const recovered = await accounts.autoRecoverBrowserAccount(accountId);
       if (!recovered) return null;
-      return accounts.getAccountCredentials(accountId);
+      return accounts.getAccountCredentials(accountId, { strict: true });
     },
   });
 
@@ -184,7 +210,20 @@ export function createGatewayManager(
     label: string;
   } | null> {
     const cleanId = (accountId ?? "").trim() || null;
-    const creds = await accounts.getAccountCredentials(cleanId);
+    if (cleanId) {
+      let creds = await accounts.getAccountCredentials(cleanId, { strict: true });
+      if (!creds && (await accounts.autoRecoverBrowserAccount(cleanId))) {
+        creds = await accounts.getAccountCredentials(cleanId, { strict: true });
+      }
+      if (!creds) {
+        return null;
+      }
+      boundAccountId = creds.accountId;
+      boundAccountEmail = creds.email;
+      return { accountId: creds.accountId, email: creds.email, label: creds.label };
+    }
+
+    const creds = await accounts.getAccountCredentials(null);
     if (!creds) {
       boundAccountId = null;
       boundAccountEmail = null;

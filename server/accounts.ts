@@ -25,7 +25,12 @@ import {
   defaultAccountLabel,
   googleEmailsMatch,
 } from "../shared/email";
-import { resolveGemBrowserArg } from "./browsers";
+import {
+  buildGeminiBrowserLoginUrl,
+  discoverInstalledBrowsers,
+  launchBrowserProfileUrl,
+  resolveGemBrowserArg,
+} from "./browsers";
 import { AntigravitlyError, toPublicDiagnostic } from "./errors";
 import {
   checkCookieHealth,
@@ -245,10 +250,45 @@ export interface StreamTurnResult {
   cursor?: ConversationCursor;
 }
 
-export function createAccountManager(dataRoot: string, settingsStore: SettingsStore) {
+export interface ReconnectAccountResult {
+  account: AccountSummary;
+  reconnected: boolean;
+  needsBrowserLogin: boolean;
+  loginUrl: string | null;
+  launchedBrowser: boolean;
+  reason: string | null;
+}
+
+export interface AccountManagerDeps {
+  extractChromiumGoogleCookies: typeof extractChromiumGoogleCookies;
+  syncGeminiSessionState: typeof syncGeminiSessionState;
+  probeSignedInSlots: typeof probeSignedInSlots;
+  rotateGoogleCookies: typeof rotateGoogleCookies;
+  discoverInstalledBrowsers: typeof discoverInstalledBrowsers;
+  launchBrowserProfileUrl: typeof launchBrowserProfileUrl;
+  streamGemTurn: typeof streamGemTurn;
+  usageReader: ReturnType<typeof createGeminiUsageReader>;
+}
+
+export function createAccountManager(
+  dataRoot: string,
+  settingsStore: SettingsStore,
+  depsOverride?: Partial<AccountManagerDeps>,
+) {
   const accountsRoot = join(dataRoot, "accounts");
   const lifetime = new AbortController();
-  const usageReader = createGeminiUsageReader();
+  const deps: AccountManagerDeps = {
+    extractChromiumGoogleCookies,
+    syncGeminiSessionState,
+    probeSignedInSlots,
+    rotateGoogleCookies,
+    discoverInstalledBrowsers,
+    launchBrowserProfileUrl,
+    streamGemTurn,
+    usageReader: createGeminiUsageReader(),
+    ...depsOverride,
+  };
+  const usageReader = deps.usageReader;
 
   const activities = new Map<string, AccountActivity>();
   const busyAccounts = new Set<string>();
@@ -420,8 +460,14 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       );
     }
 
-    const { cookie } = await extractChromiumGoogleCookies(browser, profileDir);
-    const probed = await probeSignedInSlots(cookie, lifetime.signal, { maxSlots: 10 });
+    const { cookie } = await deps.extractChromiumGoogleCookies(browser, profileDir);
+    let probed = await deps.probeSignedInSlots(cookie, lifetime.signal, { maxSlots: 10 });
+    if (probed.length === 0) {
+      const rotated = await deps.rotateGoogleCookies(cookie, lifetime.signal).catch(() => null);
+      if (rotated?.ok && rotated.changed) {
+        probed = await deps.probeSignedInSlots(rotated.cookie, lifetime.signal, { maxSlots: 10 });
+      }
+    }
     if (probed.length === 0) {
       throw new AntigravitlyError(
         "NO_SIGNED_IN_ACCOUNTS",
@@ -479,19 +525,41 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
 
     let committed = false;
     try {
-      const { cookie } = await extractChromiumGoogleCookies(input.browser, input.profileDir);
-      const state = await syncGeminiSessionState({
-        cookie,
-        slot: input.slot,
-        cookieSource: {
-          mode: "chrome",
-          browser: gemBrowser,
-          profile_id: input.profileDir,
-          authuser: input.slot,
-          refreshed_at: new Date().toISOString(),
-        },
-        signal: lifetime.signal,
-      });
+      const extracted = await deps.extractChromiumGoogleCookies(input.browser, input.profileDir);
+      let activeCookie = extracted.cookie;
+      const cookieSource = {
+        mode: "chrome",
+        browser: gemBrowser,
+        profile_id: input.profileDir,
+        authuser: input.slot,
+        refreshed_at: new Date().toISOString(),
+      };
+      let state: GemSessionState;
+      try {
+        state = await deps.syncGeminiSessionState({
+          cookie: activeCookie,
+          slot: input.slot,
+          cookieSource,
+          signal: lifetime.signal,
+        });
+      } catch (syncError) {
+        if (syncError instanceof AntigravitlyError && syncError.code === "SESSION_EXPIRED") {
+          const rotated = await deps.rotateGoogleCookies(activeCookie, lifetime.signal).catch(() => null);
+          if (rotated?.ok && rotated.changed) {
+            activeCookie = rotated.cookie;
+            state = await deps.syncGeminiSessionState({
+              cookie: activeCookie,
+              slot: input.slot,
+              cookieSource,
+              signal: lifetime.signal,
+            });
+          } else {
+            throw syncError;
+          }
+        } else {
+          throw syncError;
+        }
+      }
 
       if (!googleEmailsMatch(state.email, input.email)) {
         throw new AntigravitlyError(
@@ -506,7 +574,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
         );
       }
 
-      await persistSyncedSession(newSessionPath, cookie, state);
+      await persistSyncedSession(newSessionPath, activeCookie, state);
       const hydratedModels = hydrateModelsFromSessionState(state);
 
       const source: AccountSource = {
@@ -554,6 +622,95 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
   }
 
   /**
+   * Attempts automatic reconnect for a browser-linked account:
+   * 1. Bound `(browser, profileDir, slot)` (with RotateCookies retry on SESSION_EXPIRED).
+   * 2. Re-probing slots `u/0..u/9` in the bound profile if Google shifted authuser indices.
+   * 3. Optionally probing sibling profiles of the same browser (reuses the cached Safe Storage key).
+   */
+  async function tryReconnectBrowserAccount(
+    record: SavedAccount,
+    options: { probeSiblingProfiles?: boolean } = {},
+  ): Promise<SavedAccount> {
+    if (record.source.kind !== "browser") {
+      throw new AntigravitlyError(
+        "BROWSER_COOKIE_BLOCKED",
+        "This account was imported via Copy as cURL.",
+      );
+    }
+
+    const src = record.source;
+    let primaryError: unknown;
+    try {
+      return await connectSingleBrowserSelection({
+        browser: src.browser,
+        browserName: src.browserName,
+        profileDir: src.profileDir,
+        profileName: src.profileName,
+        email: record.email,
+        slot: src.slot,
+        label: record.label,
+        existingAccount: record,
+      });
+    } catch (err) {
+      primaryError = err;
+    }
+
+    const primaryDiag = toPublicDiagnostic(primaryError, "Could not reconnect this account.");
+    if (
+      primaryDiag.code === "APP_BOUND_ENCRYPTION" ||
+      primaryDiag.code === "BROWSER_COOKIE_BLOCKED"
+    ) {
+      throw primaryError;
+    }
+
+    const probeProfileForEmail = async (profileDir: string, profileName: string) => {
+      const { cookie } = await deps.extractChromiumGoogleCookies(src.browser, profileDir);
+      let probed = await deps.probeSignedInSlots(cookie, lifetime.signal, { maxSlots: 10 });
+      if (probed.length === 0) {
+        const rotated = await deps.rotateGoogleCookies(cookie, lifetime.signal).catch(() => null);
+        if (rotated?.ok && rotated.changed) {
+          probed = await deps.probeSignedInSlots(rotated.cookie, lifetime.signal, { maxSlots: 10 });
+        }
+      }
+      const matchedSlot = probed.find((entry) => googleEmailsMatch(entry.email, record.email));
+      if (!matchedSlot) return null;
+      return connectSingleBrowserSelection({
+        browser: src.browser,
+        browserName: src.browserName,
+        profileDir,
+        profileName,
+        email: record.email,
+        slot: matchedSlot.slot,
+        label: record.label,
+        existingAccount: record,
+      });
+    };
+
+    try {
+      const sameProfileMatch = await probeProfileForEmail(src.profileDir, src.profileName);
+      if (sameProfileMatch) return sameProfileMatch;
+    } catch {
+      // Continue to optional sibling profile probe or fall back to browser sign-in.
+    }
+
+    if (options.probeSiblingProfiles) {
+      const browsers = await deps.discoverInstalledBrowsers().catch(() => []);
+      const browserInfo = browsers.find((b) => b.id === src.browser && b.autoExtractSupported);
+      for (const sibling of browserInfo?.profiles ?? []) {
+        if (sibling.profileDir === src.profileDir) continue;
+        try {
+          const siblingMatch = await probeProfileForEmail(sibling.profileDir, sibling.profileName);
+          if (siblingMatch) return siblingMatch;
+        } catch {
+          // Keep checking remaining profiles of the same browser.
+        }
+      }
+    }
+
+    throw primaryError;
+  }
+
+  /**
    * Silently re-extracts fresh cookies from the bound local browser profile (~30ms SQLite WAL
    * read + ~400ms WIZ sync) for an expired browser-linked account.
    */
@@ -579,16 +736,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       busyAccounts.add(id);
       activities.set(id, { status: "running", action: "reconnect" });
       try {
-        await connectSingleBrowserSelection({
-          browser: record.source.browser,
-          browserName: record.source.browserName,
-          profileDir: record.source.profileDir,
-          profileName: record.source.profileName,
-          email: record.email,
-          slot: record.source.slot,
-          label: record.label,
-          existingAccount: record,
-        });
+        await tryReconnectBrowserAccount(record, { probeSiblingProfiles: false });
         notifyChange();
         return true;
       } catch {
@@ -649,7 +797,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
-        const rotated = await rotateGoogleCookies(cookie, controller.signal);
+        const rotated = await deps.rotateGoogleCookies(cookie, controller.signal);
         if (rotated.ok && rotated.changed) {
           await writePrivateFileAtomic(cookiePath, `${rotated.cookie}\n`);
           anyUpdated = true;
@@ -674,7 +822,10 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
   }, COOKIE_KEEPALIVE_INTERVAL_MS);
   (keepaliveTimer as unknown as { unref?: () => void }).unref?.();
 
-  async function loadAccountCredentialsById(accountId?: string | null): Promise<{
+  async function loadAccountCredentialsById(
+    accountId?: string | null,
+    options: { strict?: boolean } = {},
+  ): Promise<{
     accountId: string;
     label: string;
     email: string;
@@ -684,12 +835,15 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
   } | null> {
     const records = await readAllRecords();
     const defaultId = await resolveEffectiveDefaultAccountId(records);
-    const wanted = accountId?.trim() || defaultId;
-    const target =
-      (wanted
+    const wanted = accountId?.trim() || (options.strict ? "" : defaultId);
+    const target = options.strict
+      ? wanted
         ? records.find((r) => r.id === wanted && Boolean(r.sessionDir) && r.health === "connected")
-        : undefined) ??
-      records.find((r) => Boolean(r.sessionDir) && r.health === "connected");
+        : undefined
+      : (wanted
+          ? records.find((r) => r.id === wanted && Boolean(r.sessionDir) && r.health === "connected")
+          : undefined) ??
+        records.find((r) => Boolean(r.sessionDir) && r.health === "connected");
     if (!target || !target.sessionDir) return null;
 
     const sessionDir = join(accountsRoot, target.id, target.sessionDir);
@@ -731,8 +885,11 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       };
     },
 
-    async getAccountCredentials(accountId?: string | null) {
-      return loadAccountCredentialsById(accountId);
+    async getAccountCredentials(
+      accountId?: string | null,
+      options?: { strict?: boolean },
+    ) {
+      return loadAccountCredentialsById(accountId, options);
     },
 
     async getAccountSessionPaths(accountId: string): Promise<{
@@ -874,7 +1031,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
         );
       }
 
-      const probed = await probeSignedInSlots(cookie, lifetime.signal, {
+      const probed = await deps.probeSignedInSlots(cookie, lifetime.signal, {
         maxSlots: 10,
         preferredSlot: detectedSlot,
       });
@@ -929,7 +1086,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
 
       let committed = false;
       try {
-        const state = await syncGeminiSessionState({
+        const state = await deps.syncGeminiSessionState({
           cookie,
           slot: input.slot,
           signal: lifetime.signal,
@@ -1009,7 +1166,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       activities.set(id, { status: "running", action: "refresh" });
       try {
         const cookie = (await readFile(join(sessionPath, "cookie.txt"), "utf8")).trim();
-        const state = await syncGeminiSessionState({
+        const state = await deps.syncGeminiSessionState({
           cookie,
           slot: record.source.slot,
           ...(record.source.kind === "browser"
@@ -1059,45 +1216,198 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       }
     },
 
-    async reconnect(id: string): Promise<AccountSummary> {
-      if (busyAccounts.has(id) || activeTurns.has(id)) {
-        throw new AntigravitlyError("ACCOUNT_BUSY", "Wait for active turns on this account to finish before reconnecting.");
-      }
-
+    async reconnect(
+      id: string,
+      options: { checkOnly?: boolean } = {},
+    ): Promise<ReconnectAccountResult> {
+      const checkOnly = options.checkOnly === true;
       const record = await readAccountRecord(id);
-      if (record.source.kind !== "browser") {
+      const loginUrl = buildGeminiBrowserLoginUrl(record.email);
+
+      if (busyAccounts.has(id) || activeTurns.has(id)) {
+        if (checkOnly) {
+          const all = await readAllRecords();
+          const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+          const connected = Boolean(record.sessionDir) && record.health === "connected";
+          return {
+            account: toSummary(record, defaultAccountId),
+            reconnected: connected,
+            needsBrowserLogin: !connected,
+            loginUrl: connected ? null : loginUrl,
+            launchedBrowser: false,
+            reason: connected ? null : (record.lastError?.message ?? "Account is busy."),
+          };
+        }
         throw new AntigravitlyError(
-          "BROWSER_COOKIE_BLOCKED",
-          "This account was imported via Copy as cURL. Use Import via Copy as cURL to refresh its cookies.",
+          "ACCOUNT_BUSY",
+          "Wait for active turns on this account to finish before reconnecting.",
         );
       }
 
+      if (record.source.kind !== "browser") {
+        // For cURL accounts, try refreshing existing saved cookies (with RotateCookies) first;
+        // if that fails, hand back the browser sign-in URL so the user can grab fresh cookies.
+        if (record.sessionDir) {
+          const sessionPath = join(accountsRoot, id, record.sessionDir);
+          busyAccounts.add(id);
+          if (!checkOnly) {
+            activities.set(id, { status: "running", action: "reconnect" });
+          }
+          try {
+            let cookie = (await readFile(join(sessionPath, "cookie.txt"), "utf8")).trim();
+            let state: GemSessionState;
+            try {
+              state = await deps.syncGeminiSessionState({
+                cookie,
+                slot: record.source.slot,
+                signal: lifetime.signal,
+              });
+            } catch (syncError) {
+              if (syncError instanceof AntigravitlyError && syncError.code === "SESSION_EXPIRED") {
+                const rotated = await deps.rotateGoogleCookies(cookie, lifetime.signal).catch(() => null);
+                if (rotated?.ok && rotated.changed) {
+                  cookie = rotated.cookie;
+                  state = await deps.syncGeminiSessionState({
+                    cookie,
+                    slot: record.source.slot,
+                    signal: lifetime.signal,
+                  });
+                } else {
+                  throw syncError;
+                }
+              } else {
+                throw syncError;
+              }
+            }
+            await persistSyncedSession(sessionPath, cookie, state);
+            const hydratedModels = hydrateModelsFromSessionState(state);
+            const updated: SavedAccount = {
+              ...record,
+              health: "connected",
+              availableModels: hydratedModels,
+              defaultModelId: pickDefaultModelId(hydratedModels, record.defaultModelId),
+              lastSyncedAt: new Date().toISOString(),
+              lastError: null,
+            };
+            await writeAccountRecord(updated);
+            usageCache.delete(id);
+            notifyChange();
+            const all = await readAllRecords();
+            const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+            return {
+              account: toSummary(updated, defaultAccountId),
+              reconnected: true,
+              needsBrowserLogin: false,
+              loginUrl: null,
+              launchedBrowser: false,
+              reason: null,
+            };
+          } catch (error) {
+            const diag = toPublicDiagnostic(
+              error,
+              "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.",
+            );
+            const nextHealth = diag.code === "SESSION_EXPIRED" ? "expired" : "error";
+            const updatedRecord: SavedAccount = {
+              ...record,
+              health: nextHealth,
+              lastError: diag,
+            };
+            if (
+              !checkOnly ||
+              record.health !== nextHealth ||
+              record.lastError?.code !== diag.code ||
+              record.lastError?.message !== diag.message
+            ) {
+              await writeAccountRecord(updatedRecord).catch(() => {});
+              notifyChange();
+            }
+            const all = await readAllRecords();
+            const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+            return {
+              account: toSummary(updatedRecord, defaultAccountId),
+              reconnected: false,
+              needsBrowserLogin: true,
+              loginUrl,
+              launchedBrowser: false,
+              reason: diag.message,
+            };
+          } finally {
+            activities.delete(id);
+            busyAccounts.delete(id);
+          }
+        }
+
+        const all = await readAllRecords();
+        const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+        return {
+          account: toSummary(record, defaultAccountId),
+          reconnected: false,
+          needsBrowserLogin: true,
+          loginUrl,
+          launchedBrowser: false,
+          reason:
+            "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.",
+        };
+      }
+
       busyAccounts.add(id);
-      activities.set(id, { status: "running", action: "reconnect" });
+      if (!checkOnly) {
+        activities.set(id, { status: "running", action: "reconnect" });
+      }
       try {
-        const updated = await connectSingleBrowserSelection({
-          browser: record.source.browser,
-          browserName: record.source.browserName,
-          profileDir: record.source.profileDir,
-          profileName: record.source.profileName,
-          email: record.email,
-          slot: record.source.slot,
-          label: record.label,
-          existingAccount: record,
-        });
+        const updated = await tryReconnectBrowserAccount(record, { probeSiblingProfiles: true });
         notifyChange();
         const all = await readAllRecords();
         const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
-        return toSummary(updated, defaultAccountId);
+        return {
+          account: toSummary(updated, defaultAccountId),
+          reconnected: true,
+          needsBrowserLogin: false,
+          loginUrl: null,
+          launchedBrowser: false,
+          reason: null,
+        };
       } catch (error) {
         const diag = toPublicDiagnostic(error, "Could not reconnect this account.");
-        await writeAccountRecord({
+        const nextHealth: SavedAccount["health"] =
+          diag.code === "SESSION_EXPIRED" ||
+          diag.code === "NO_SIGNED_IN_ACCOUNTS" ||
+          diag.code === "EMAIL_MISMATCH" ||
+          diag.code === "SLOT_MISMATCH"
+            ? "expired"
+            : "error";
+        const updatedRecord: SavedAccount = {
           ...record,
-          health: diag.code === "SESSION_EXPIRED" ? "expired" : "error",
+          health: nextHealth,
           lastError: diag,
-        }).catch(() => {});
-        notifyChange();
-        throw error;
+        };
+        if (
+          !checkOnly ||
+          record.health !== nextHealth ||
+          record.lastError?.code !== diag.code ||
+          record.lastError?.message !== diag.message
+        ) {
+          await writeAccountRecord(updatedRecord).catch(() => {});
+          notifyChange();
+        }
+
+        const launchedBrowser = checkOnly
+          ? false
+          : await deps
+              .launchBrowserProfileUrl(record.source.browser, record.source.profileDir, loginUrl)
+              .catch(() => false);
+
+        const all = await readAllRecords();
+        const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+        return {
+          account: toSummary(updatedRecord, defaultAccountId),
+          reconnected: false,
+          needsBrowserLogin: true,
+          loginUrl,
+          launchedBrowser,
+          reason: diag.message,
+        };
       } finally {
         activities.delete(id);
         busyAccounts.delete(id);
@@ -1318,11 +1628,11 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
           );
         }
 
-        const creds = await loadAccountCredentialsById(id);
+        const creds = await loadAccountCredentialsById(id, { strict: true });
         if (!creds) {
           throw new AntigravitlyError(
             "SESSION_EXPIRED",
-            "Saved session state is missing. Click Reconnect on this account.",
+            "Saved session state is missing or expired. Click Reconnect on this account.",
           );
         }
 
@@ -1331,7 +1641,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
         const effort = options.effort ?? (await settingsStore.read()).defaultEffort;
 
         try {
-          const result = await streamGemTurn({
+          const result = await deps.streamGemTurn({
             prompt,
             state: creds.state,
             cookie: creds.cookie,
@@ -1347,7 +1657,13 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
           });
 
           if (!result.text.trim()) {
-            throw new AntigravitlyError("UPSTREAM_ERROR", "Gemini Web returned an empty response.");
+            const upstreamMsg = result.errors
+              .map((entry) => (typeof entry.message === "string" ? entry.message.trim() : ""))
+              .find(Boolean);
+            throw new AntigravitlyError(
+              "UPSTREAM_ERROR",
+              upstreamMsg || "Gemini Web returned an empty response.",
+            );
           }
 
           const nextCursor = conversationCursorSchema.safeParse({
@@ -1406,7 +1722,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
       id: string,
       options: { limit?: number; timeoutMs?: number } = {},
     ): Promise<GeminiWebConversationEntry[] | null> {
-      const creds = await loadAccountCredentialsById(id);
+      const creds = await loadAccountCredentialsById(id, { strict: true });
       if (!creds) return null;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 6000);
@@ -1443,7 +1759,7 @@ export function createAccountManager(dataRoot: string, settingsStore: SettingsSt
     async deleteWebConversation(id: string, conversationId: string): Promise<boolean> {
       const cleanConvId = conversationId.trim();
       if (!/^c_[0-9a-f]{8,}$/i.test(cleanConvId)) return false;
-      const creds = await loadAccountCredentialsById(id);
+      const creds = await loadAccountCredentialsById(id, { strict: true });
       if (!creds) return false;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
