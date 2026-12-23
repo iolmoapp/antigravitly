@@ -312,7 +312,7 @@ if (args.includes("--version") || args.includes("-v")) {
 }
 
 if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
-  console.log(\`gem \${VERSION} — Fast Gemini Web CLI & Gateway\\n\\nUsage:\\n  gem --version\\n  gem status\\n  gem models\\n  gem chat [-m <model>] [-e <low|medium|high|xhigh>] <prompt>\`);
+  console.log(\`gem \${VERSION} — Fast Gemini Web CLI & Gateway\\n\\nUsage:\\n  gem --version\\n  gem status\\n  gem models\\n  gem chat [-m <model>] [-e <low|medium|high>] <prompt>\`);
   process.exit(0);
 }
 

@@ -50,7 +50,7 @@ export function toGatewayModelId(rawTitle: string, fallbackId?: string): string 
 }
 
 function supportsReasoning(_model: HydratedModel): boolean {
-  // Match Google's Antigravity provider: expose Google's 4 thinking levels (low/medium/high/xhigh) on every Gemini model.
+  // Match Gemini Web's 3 thinking levels (low/medium/high) on every Gemini model.
   return true;
 }
 

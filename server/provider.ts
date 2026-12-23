@@ -150,7 +150,6 @@ export const THINKING_OPTIONS: readonly ProviderThinkingOption[] = [
   { id: "low", label: "Low", description: "Fast responses with lighter reasoning" },
   { id: "medium", label: "Medium", description: "Balanced reasoning depth" },
   { id: "high", label: "High", description: "Deep reasoning for complex tasks", isDefault: true },
-  { id: "xhigh", label: "Extra", description: "Extra-high reasoning depth" },
 ];
 
 export const ANTIGRAVITLY_MODES: readonly ProviderMode[] = [

@@ -8,18 +8,22 @@ export const AGY_USAGE_SOURCE_ID = "antigravitly-agy-accounts" as const;
 export const accountIdSchema = z.uuid();
 export const slotIndexSchema = z.string().regex(/^\d{1,3}$/);
 
-export const EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"] as const;
+export const EFFORT_OPTIONS = ["low", "medium", "high"] as const;
 export const effortSchema = z.enum(EFFORT_OPTIONS);
 export type EffortOption = z.output<typeof effortSchema>;
 
 export function normalizeEffortOption(raw: unknown, fallback: EffortOption = "high"): EffortOption {
-  if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh") {
+  if (raw === "low" || raw === "medium" || raw === "high") {
     return raw;
   }
-  if (raw === "max" || raw === "extra" || raw === "deep" || raw === "deep-think") {
-    return "xhigh";
-  }
-  if (raw === "auto") {
+  if (
+    raw === "xhigh" ||
+    raw === "max" ||
+    raw === "extra" ||
+    raw === "deep" ||
+    raw === "deep-think" ||
+    raw === "auto"
+  ) {
     return "high";
   }
   return fallback;

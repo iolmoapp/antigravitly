@@ -125,14 +125,14 @@ export function buildFallbackGatewayModels(): GatewayModelInfo[] {
   ];
 }
 
-// Match Google's Antigravity thinking levels (Low / Medium / High / Extra) across Pi, OpenCode, and Codex.
+// Match Gemini Web's 3 thinking levels (Low / Medium / High, default High) across Pi, OpenCode, and Codex.
 const GOOGLE_PI_THINKING_LEVEL_MAP = {
   off: null,
   minimal: null,
   low: "low",
   medium: "medium",
   high: "high",
-  xhigh: "xhigh",
+  xhigh: null,
   max: null,
 } as const;
 
@@ -140,14 +140,12 @@ const GOOGLE_OPENCODE_VARIANTS = {
   low: { reasoningEffort: "low" },
   medium: { reasoningEffort: "medium" },
   high: { reasoningEffort: "high" },
-  xhigh: { reasoningEffort: "xhigh" },
 } as const;
 
 const GOOGLE_CODEX_REASONING_LEVELS = [
   { effort: "low", description: "Fast responses with lighter reasoning" },
   { effort: "medium", description: "Balances speed and reasoning depth" },
   { effort: "high", description: "Greater reasoning depth for complex problems" },
-  { effort: "xhigh", description: "Extra high reasoning depth for complex problems" },
 ] as const;
 
 function ensureGeminiPrefix(label: string): string {
@@ -824,15 +822,16 @@ function createCodexAdapter(): HarnessAdapter {
           };
           const expectedModels =
             ctx.gateway.models.length > 0 ? ctx.gateway.models : buildFallbackGatewayModels();
-          const hasAllWithXhighAndLabel = expectedModels.every((expected) => {
+          const hasExpectedLevelsAndLabel = expectedModels.every((expected) => {
             const entry = parsedCatalog.models?.find((m) => m.slug === expected.id);
             const efforts = entry?.supported_reasoning_levels?.map((l) => l.effort) ?? [];
             return (
               entry?.display_name === ensureGeminiPrefix(expected.label) &&
-              ["low", "medium", "high", "xhigh"].every((e) => efforts.includes(e))
+              efforts.length === 3 &&
+              ["low", "medium", "high"].every((e) => efforts.includes(e))
             );
           });
-          if (!hasAllWithXhighAndLabel) {
+          if (!hasExpectedLevelsAndLabel) {
             driftReasons.push("Codex model catalog labels or thinking levels need update");
           }
         } catch {
@@ -1064,7 +1063,10 @@ function createPiAdapter(): HarnessAdapter {
             typeof rec.name === "string" &&
             rec.name.startsWith("Gemini · ") &&
             Boolean(map) &&
-            map?.xhigh === "xhigh" &&
+            map?.low === "low" &&
+            map?.medium === "medium" &&
+            map?.high === "high" &&
+            map?.xhigh === null &&
             map?.off === null &&
             map?.minimal === null &&
             map?.max === null
@@ -1311,7 +1313,13 @@ function createOpenCodeAdapter(): HarnessAdapter {
           return (
             typeof item?.name === "string" &&
             item.name.startsWith("Gemini · ") &&
-            Boolean(variants && "low" in variants && "medium" in variants && "high" in variants && "xhigh" in variants)
+            Boolean(
+              variants &&
+                "low" in variants &&
+                "medium" in variants &&
+                "high" in variants &&
+                !("xhigh" in variants),
+            )
           );
         });
 

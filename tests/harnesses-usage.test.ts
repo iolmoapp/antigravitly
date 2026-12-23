@@ -120,7 +120,7 @@ describe("Pi models.json non-destructive merge and unsync", () => {
       low: "low",
       medium: "medium",
       high: "high",
-      xhigh: "xhigh",
+      xhigh: null,
       max: null,
     });
 
@@ -295,7 +295,6 @@ describe("Codex config.toml and .env non-destructive merge, ordering, and unsync
       "low",
       "medium",
       "high",
-      "xhigh",
     ]);
     expect(parsed.models[1].priority).toBeGreaterThan(parsed.models[0].priority);
   });
@@ -393,7 +392,7 @@ describe("OpenCode JSONC comment-preserving merge and unsync", () => {
         (parsed.provider.gemini.models["gemini-neon"] as { variants: Record<string, unknown> })
           .variants,
       ),
-    ).toEqual(["low", "medium", "high", "xhigh"]);
+    ).toEqual(["low", "medium", "high"]);
 
     // Opt-in set default preserves comments too.
     const withDefault = setOpenCodeDefaultModelJsonc(merged, "gemini-neon");
@@ -817,14 +816,14 @@ describe("Provider-scoped single-account usage discovery and expired session det
     ).rejects.toMatchObject({ code: "SESSION_EXPIRED" });
   });
 
-  it("matches Google's Antigravity thinking levels and exposes Full access mode on Antigravitly", () => {
-    expect(THINKING_OPTIONS.map(({ id, label }) => [id, label])).toEqual([
-      ["low", "Low"],
-      ["medium", "Medium"],
-      ["high", "High"],
-      ["xhigh", "Extra"],
+  it("exposes Gemini's 3 thinking levels (default high) and Full access mode on Antigravitly", () => {
+    expect(THINKING_OPTIONS.map(({ id, label, isDefault }) => [id, label, Boolean(isDefault)])).toEqual([
+      ["low", "Low", false],
+      ["medium", "Medium", false],
+      ["high", "High", true],
     ]);
-    expect(normalizeEffortOption("max")).toBe("xhigh");
+    expect(normalizeEffortOption("xhigh")).toBe("high");
+    expect(normalizeEffortOption("max")).toBe("high");
     expect(normalizeEffortOption("auto")).toBe("high");
     expect(ANTIGRAVITLY_MODES.map((m) => m.id)).toEqual(["chat", "agent", "full-access"]);
     expect(ANTIGRAVITLY_MODES[2]).toMatchObject({

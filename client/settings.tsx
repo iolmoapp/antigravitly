@@ -592,14 +592,11 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
 
           <SettingsSelect
             label="Default Thinking Effort"
-            hint="Default Google reasoning level (Low / Medium / High / Extra) for new Gemini sessions."
+            hint="Default Gemini reasoning level (Low / Medium / High) for new Gemini sessions."
             value={settings?.defaultEffort ?? "high"}
             options={EFFORT_OPTIONS.map((opt) => ({
               value: opt,
-              label:
-                opt === "xhigh"
-                  ? "Extra"
-                  : opt[0].toUpperCase() + opt.slice(1),
+              label: opt[0].toUpperCase() + opt.slice(1),
             }))}
             disabled={updateSettingsMutation.isPending}
             onValueChange={(value) =>
