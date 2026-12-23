@@ -175,7 +175,10 @@ function parseFirstLineVersion(stdout: string, stderr = ""): string | null {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find(Boolean);
-  return combined ? combined.slice(0, 80) : null;
+  if (!combined) return null;
+  const gemMatch = /^gem\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/i.exec(combined);
+  if (gemMatch?.[1]) return gemMatch[1];
+  return combined.slice(0, 80);
 }
 
 /**

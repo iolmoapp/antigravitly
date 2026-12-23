@@ -409,6 +409,60 @@ process.exit(2);
 }
 
 /**
+ * Strictly read-only probe of an installed `gem` CLI binary's actual version (`gem --version`),
+ * so Settings always reflects the real installed CLI version after `gem update` or Update All.
+ */
+async function readInstalledGemVersion(binaryPath: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawnProcess(binaryPath, ["--version"], {
+      cwd: homedir(),
+      env: { ...process.env, NO_COLOR: "1" },
+      stdio: "pipe",
+    });
+    let out = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      void terminateProcess(child).catch(() => {});
+    }, 4_000);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (out.length < 4096) out += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      if (out.length < 4096) out += chunk;
+    });
+    child.on("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve(null);
+        return;
+      }
+      const line = out
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      if (!line) {
+        resolve(null);
+        return;
+      }
+      const semver = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(line);
+      resolve(semver ? `gem ${semver[1]}` : line.slice(0, 60));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end();
+  });
+}
+
+/**
  * Read-only health check for the embedded Gem runtime and optional standalone `gem` CLI.
  * Never downloads, writes, or runs installers on the daemon host.
  */
@@ -420,11 +474,15 @@ export async function checkGemHealth(
   const platform = normalizeHostPlatform(envOptions?.platform ?? process.platform);
   try {
     const resolved = await resolveGemBinary(customBinaryPath, envOptions);
+    const liveVersion =
+      resolved && (!envOptions?.platform || envOptions.platform === process.platform)
+        ? await readInstalledGemVersion(resolved.path).catch(() => null)
+        : null;
     return {
       available: true,
       embedded: true,
       cliInstalled: Boolean(resolved),
-      version: `gem ${GEM_VERSION} (native)`,
+      version: liveVersion ?? `gem ${GEM_VERSION} (native)`,
       resolvedPath: resolved?.path ?? null,
       source: resolved?.source ?? "embedded",
       platform,
