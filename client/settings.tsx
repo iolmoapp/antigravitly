@@ -1,5 +1,6 @@
 import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
 import {
+  Modal,
   SettingsCard,
   SettingsRow,
   SettingsSection,
@@ -12,16 +13,19 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   EFFORT_OPTIONS,
+  UPDATABLE_TOOL_IDS,
   clearSessionHistoryRpc,
   ensureDepsRpc,
   envStatusRpc,
   getInstallableCliCatalog,
   listAccountsRpc,
   updateSettingsRpc,
+  updateToolsRpc,
   type EffortOption,
   type HostPlatform,
   type InstallableToolId,
   type QuotaDisplayMode,
+  type ToolUpdateResult,
 } from "../shared/contracts";
 import { AccountCard } from "./account-card";
 import { GatewayHarnessesSection } from "./gateway-harnesses";
@@ -47,6 +51,11 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [installPromptDeclined, setInstallPromptDeclined] = useState(false);
   const [confirmInstallStep, setConfirmInstallStep] = useState(false);
+  const [agyApprovalModalOpen, setAgyApprovalModalOpen] = useState(false);
+  const [updateResults, setUpdateResults] = useState<{
+    results: ToolUpdateResult[];
+    resyncedHarnesses: string[];
+  } | null>(null);
   const [selectedInstallTools, setSelectedInstallTools] = useState<
     Record<InstallableToolId, boolean>
   >({
@@ -57,6 +66,7 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
 
   const fetchEnv = useRpc(envStatusRpc);
   const ensureDeps = useRpc(ensureDepsRpc);
+  const updateTools = useRpc(updateToolsRpc);
   const saveSettings = useRpc(updateSettingsRpc);
   const fetchAccounts = useRpc(listAccountsRpc);
   const clearHistory = useRpc(clearSessionHistoryRpc);
@@ -77,6 +87,8 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const health = envQuery.data?.health;
   const agyHealth = envQuery.data?.agyHealth;
   const piHealth = envQuery.data?.piHealth;
+  const opencodeHealth = envQuery.data?.opencodeHealth;
+  const codexHealth = envQuery.data?.codexHealth;
   const settings = envQuery.data?.settings;
   const hostPlatform: HostPlatform = health?.platform ?? "darwin";
   const quotaDisplayMode: QuotaDisplayMode = settings?.quotaDisplayMode ?? "consumed";
@@ -87,6 +99,20 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
     ...(piHealth && !piHealth.available ? (["pi"] as const) : []),
   ];
   const approvedToolsToInstall = missingTools.filter((tool) => selectedInstallTools[tool]);
+  const hasAnyUpdatableTool = Boolean(
+    agyHealth?.available ||
+      health?.cliInstalled ||
+      piHealth?.available ||
+      opencodeHealth?.available ||
+      codexHealth?.available,
+  );
+
+  function handleRequestInstallAgy() {
+    setInstallPromptDeclined(false);
+    setSelectedInstallTools((prev) => ({ ...prev, agy: true }));
+    setConfirmInstallStep(true);
+    setAgyApprovalModalOpen(true);
+  }
 
   useEffect(() => {
     if (settings && !binaryDirty) {
@@ -98,7 +124,10 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
     mutationFn: (tools: InstallableToolId[]) => ensureDeps({ approved: true, tools }),
     onSuccess: (res, tools) => {
       setConfirmInstallStep(false);
+      setAgyApprovalModalOpen(false);
       queryClient.setQueryData(["antigravitly", "env"], res);
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "harnesses"] });
       const installedNames = tools.filter((tool) => {
         if (tool === "gem") return Boolean(res.health.cliInstalled);
         if (tool === "agy") return res.agyHealth.available;
@@ -113,6 +142,44 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
           (tools.includes("gem") && !res.health.cliInstalled ? res.health.error : null) ??
           "Some selected CLI tools did not finish installing.";
         toast.show(msg, { variant: "warning" });
+      }
+    },
+    onError: (err) => toast.error(cleanRpcError(err)),
+  });
+
+  const updateToolsMutation = useMutation({
+    mutationFn: () => updateTools({ approved: true, tools: [...UPDATABLE_TOOL_IDS] }),
+    onSuccess: (res) => {
+      queryClient.setQueryData(["antigravitly", "env"], {
+        health: res.health,
+        agyHealth: res.agyHealth,
+        piHealth: res.piHealth,
+        opencodeHealth: res.opencodeHealth,
+        codexHealth: res.codexHealth,
+        settings: res.settings,
+      });
+      setUpdateResults({
+        results: res.results,
+        resyncedHarnesses: res.resyncedHarnesses,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "harnesses"] });
+      const updatedCount = res.results.filter((r) => r.status === "updated").length;
+      const failedCount = res.results.filter((r) => r.status === "failed").length;
+      const upToDateCount = res.results.filter((r) => r.status === "up_to_date").length;
+      if (failedCount > 0) {
+        toast.show(
+          `Updated ${updatedCount}, ${upToDateCount} up to date, ${failedCount} failed.`,
+          { variant: "warning" },
+        );
+      } else if (updatedCount > 0) {
+        toast.show(
+          `Updated ${updatedCount} CLI ${updatedCount === 1 ? "tool" : "tools"}${res.resyncedHarnesses.length > 0 ? ` and synced ${res.resyncedHarnesses.join(", ")}` : ""}.`,
+          { variant: "success" },
+        );
+      } else {
+        toast.show("All installed CLIs and harnesses are already up to date.", {
+          variant: "success",
+        });
       }
     },
     onError: (err) => toast.error(cleanRpcError(err)),
@@ -155,11 +222,25 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: compact ? 18 : 24 }}>
-      {/* Step 1: Embedded gem Runtime, agy & Pi CLI Auto-Install Health */}
+      {/* Step 1: Embedded gem Runtime, agy & Harness CLI Health + One-Click Updater */}
       <SettingsSection
-        title="Runtime & CLI Health (gem + agy + pi)"
+        title="Runtime & CLI Health (agy + gem + harnesses)"
         trailing={
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {codexHealth?.available ? (
+              <StatusBadge
+                label={codexHealth.version ?? "codex ready"}
+                tone="success"
+                theme={theme}
+              />
+            ) : null}
+            {opencodeHealth?.available ? (
+              <StatusBadge
+                label={opencodeHealth.version ?? "opencode ready"}
+                tone="success"
+                theme={theme}
+              />
+            ) : null}
             {piHealth ? (
               <StatusBadge
                 label={
@@ -230,6 +311,16 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
                   <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
                     Pi CLI (pi {piHealth.version ?? ""}): {piHealth.resolvedPath}
                     {" · Optional Gemini harness engine"}
+                  </Text>
+                ) : null}
+                {opencodeHealth?.available ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    OpenCode CLI ({opencodeHealth.version ?? "opencode"}): {opencodeHealth.resolvedPath}
+                  </Text>
+                ) : null}
+                {codexHealth?.available ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    Codex CLI ({codexHealth.version ?? "codex"}): {codexHealth.resolvedPath}
                   </Text>
                 ) : null}
               </View>
@@ -390,28 +481,104 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               </Text>
             ) : null}
 
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              {missingTools.length > 0 && installPromptDeclined ? (
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 18 }}>
+                One-click update runs each installed CLI&apos;s native updater (agy update, gem
+                update, pi update, opencode upgrade, codex update) and re-syncs enabled harnesses.
+                Uninstalled CLIs are never downloaded without approval above.
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <ActionButton
-                  label="Review Optional CLI Installers..."
-                  icon="Download"
-                  disabled={ensureDepsMutation.isPending}
+                  label={
+                    updateToolsMutation.isPending
+                      ? "Updating CLIs & Harnesses..."
+                      : "Update All (agy, Gem, Pi, OpenCode, Codex)"
+                  }
+                  icon="ArrowUpCircle"
+                  variant="primary"
+                  disabled={!hasAnyUpdatableTool || updateToolsMutation.isPending || ensureDepsMutation.isPending}
+                  onPress={() => updateToolsMutation.mutate()}
+                  theme={theme}
+                />
+                {missingTools.length > 0 && installPromptDeclined ? (
+                  <ActionButton
+                    label="Review Optional CLI Installers..."
+                    icon="Download"
+                    disabled={ensureDepsMutation.isPending}
+                    onPress={() => {
+                      setInstallPromptDeclined(false);
+                      setConfirmInstallStep(false);
+                    }}
+                    theme={theme}
+                  />
+                ) : null}
+                <ActionButton
+                  label="Re-check"
+                  icon="RefreshCw"
+                  disabled={envQuery.isFetching}
                   onPress={() => {
-                    setInstallPromptDeclined(false);
-                    setConfirmInstallStep(false);
+                    void envQuery.refetch();
                   }}
                   theme={theme}
                 />
+              </View>
+
+              {updateResults ? (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface0,
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                    Last Update Results
+                  </Text>
+                  {updateResults.results.map((item) => (
+                    <View
+                      key={item.tool}
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: sizes.sm, flexShrink: 1 }}>
+                        {item.label}: {item.message}
+                      </Text>
+                      <StatusBadge
+                        label={
+                          item.status === "updated"
+                            ? "Updated"
+                            : item.status === "up_to_date"
+                              ? "Up to Date"
+                              : item.status === "not_installed"
+                                ? "Not Installed"
+                                : "Failed"
+                        }
+                        tone={
+                          item.status === "updated" || item.status === "up_to_date"
+                            ? "success"
+                            : item.status === "not_installed"
+                              ? "neutral"
+                              : "danger"
+                        }
+                        theme={theme}
+                      />
+                    </View>
+                  ))}
+                  {updateResults.resyncedHarnesses.length > 0 ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                      Re-synced harness configs: {updateResults.resyncedHarnesses.join(", ")}
+                    </Text>
+                  ) : null}
+                </View>
               ) : null}
-              <ActionButton
-                label="Re-check"
-                icon="RefreshCw"
-                disabled={envQuery.isFetching}
-                onPress={() => {
-                  void envQuery.refetch();
-                }}
-                theme={theme}
-              />
             </View>
 
             {/* Optional custom gem binary override */}
@@ -507,6 +674,7 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               compact={compact}
               platform={hostPlatform}
               agyAvailable={Boolean(agyHealth?.available)}
+              onRequestInstallAgy={handleRequestInstallAgy}
               onConnected={() => {
                 setShowWizard(false);
                 refreshAllAccounts();
@@ -558,6 +726,7 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               compact={compact}
               quotaDisplayMode={quotaDisplayMode}
               agyAvailable={Boolean(agyHealth?.available)}
+              onRequestInstallAgy={handleRequestInstallAgy}
               onChanged={refreshAllAccounts}
             />
           ))}
@@ -654,6 +823,76 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
           </View>
         </SettingsCard>
       </SettingsSection>
+
+      {/* Focused Approval Modal when Antigravity sign-in is requested while agy is not installed */}
+      {agyApprovalModalOpen && !agyHealth?.available ? (
+        <Modal
+          title="Approval Required — Install Antigravity CLI (agy)"
+          open={agyApprovalModalOpen}
+          onOpenChange={(next) => {
+            if (!next && !ensureDepsMutation.isPending) {
+              setAgyApprovalModalOpen(false);
+            }
+          }}
+        >
+          <Modal.Content>
+            <View style={{ gap: 12 }}>
+              <Text style={{ color: colors.foreground, fontSize: sizes.sm, lineHeight: 19 }}>
+                Starting Antigravity sign-in requires Google&apos;s Antigravity CLI (agy), which is
+                not currently installed on your Paseo daemon host. Antigravitly never downloads or
+                runs installers without your explicit approval.
+              </Text>
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface0,
+                  gap: 4,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+                  {cliCatalog.agy.name}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                  {cliCatalog.agy.purpose}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.code }}>
+                  Source: {cliCatalog.agy.sourceUrl}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.code }}>
+                  Install target: {cliCatalog.agy.targetPathHint}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label={ensureDepsMutation.isPending ? "Installing agy..." : "Approve & Install (agy)"}
+                  icon="Download"
+                  variant="primary"
+                  disabled={ensureDepsMutation.isPending}
+                  onPress={() => ensureDepsMutation.mutate(["agy"])}
+                  theme={theme}
+                />
+                <ActionButton
+                  label="Decline (Leave Uninstalled)"
+                  icon="X"
+                  disabled={ensureDepsMutation.isPending}
+                  onPress={() => {
+                    setAgyApprovalModalOpen(false);
+                    setConfirmInstallStep(false);
+                    setInstallPromptDeclined(true);
+                    toast.show("Declined agy installation. Antigravity CLI left uninstalled.", {
+                      variant: "info",
+                    });
+                  }}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
     </View>
   );
 }

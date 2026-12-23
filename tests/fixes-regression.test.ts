@@ -28,6 +28,7 @@ import {
   compileAnthropicMessagesRequest,
   compileOpenAiChatRequest,
   compileOpenAiResponsesRequest,
+  GEM_MAX_PROMPT_CHARS,
 } from "../server/gem/tool-bridge";
 import {
   createAntigravitlyProvider,
@@ -550,6 +551,153 @@ describe("prompt.image capability, local image materialization & Attachly/Forkly
       { saveBase64Image },
     );
     expect(anth.prompt).toContain("/tmp/gw-img-3.webp");
+  });
+
+  it("caps oversized prompts under 200,000 chars in provider multi-turn/huge-system and all gateway compilers", async () => {
+    // 1. Gateway compilers (OpenAI Chat, OpenAI Responses, Anthropic) never exceed GEM_MAX_PROMPT_CHARS.
+    const chat = compileOpenAiChatRequest({
+      tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
+      messages: [
+        { role: "system", content: "S".repeat(90_000) },
+        { role: "user", content: "Old message " + "A".repeat(120_000) },
+        { role: "assistant", content: "Old reply " + "B".repeat(120_000) },
+        { role: "user", content: "Final critical instruction" },
+      ],
+    });
+    expect(chat.prompt.length).toBeLessThanOrEqual(GEM_MAX_PROMPT_CHARS);
+    expect(chat.prompt).toContain(`<gem_tool_call_${chat.toolNonce}>`);
+    expect(chat.prompt).toContain("Final critical instruction");
+
+    const resp = compileOpenAiResponsesRequest({
+      instructions: "I".repeat(120_000),
+      input: [{ role: "user", content: "U".repeat(140_000) + "\nTAIL_MARKER" }],
+    });
+    expect(resp.prompt.length).toBeLessThanOrEqual(GEM_MAX_PROMPT_CHARS);
+    expect(resp.prompt).toContain("TAIL_MARKER");
+
+    const anth = compileAnthropicMessagesRequest({
+      system: "SYS".repeat(40_000),
+      messages: [
+        { role: "user", content: "M".repeat(160_000) },
+        { role: "user", content: "LAST_ANTH_TURN" },
+      ],
+    });
+    expect(anth.prompt.length).toBeLessThanOrEqual(GEM_MAX_PROMPT_CHARS);
+    expect(anth.prompt).toContain("LAST_ANTH_TURN");
+
+    // 2. Native Gemini provider compacts 280,000+ chars of systemPrompt + promptText safely without PROMPT_REJECTED.
+    const root = await makeTempDir("antigravitly-budget-");
+    const dataRoot = join(root, "data");
+    const sessionsDir = join(dataRoot, "sessions");
+    const settingsStore = createSettingsStore(dataRoot);
+    let capturedPrompt = "";
+
+    const accounts = createAccountManager(dataRoot, settingsStore, {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("budget@gmail.com", slot)),
+      streamGemTurn: vi.fn(async (opts) => {
+        capturedPrompt = opts.prompt;
+        opts.onTextDelta?.("Compacted OK.", "Compacted OK.");
+        return {
+          ok: true,
+          httpStatus: 200,
+          text: "Compacted OK.",
+          thoughts: "",
+          conversationId: "c_budget123",
+          requestId: "r_budget123",
+          responseId: "rc_budget123",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.1,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    });
+
+    await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "budget@gmail.com", slot: "0", label: "Budget" }],
+    });
+
+    const provider = createAntigravitlyProvider(accounts, settingsStore, sessionsDir);
+    const conn = await provider.registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.image", "session.configure", "session.persistence", "permission"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((ev) => events.push(ev));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open-budget",
+      sessionId: "sess-budget",
+      config: {
+        cwd: root,
+        env: {},
+        mcpServers: {},
+        mode: "full-access",
+        systemPrompt: "SYSTEM_CONTEXT_".repeat(12_000), // 180,000 chars
+        persist: true,
+        settings: {},
+      },
+      history: "skip",
+    });
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === "session.ready" && e.sessionId === "sess-budget")).toBe(true);
+    });
+
+    // Also verify session.configure gracefully normalizes legacy "xhigh" -> "high" instead of throwing.
+    await conn.send({
+      type: "session.configure",
+      requestId: "req-cfg-xhigh",
+      sessionId: "sess-budget",
+      changes: { thinkingOption: "xhigh" },
+    });
+    await vi.waitFor(() => {
+      expect(
+        events.some(
+          (e) =>
+            e.type === "session.config" &&
+            e.sessionId === "sess-budget" &&
+            e.config.thinkingOption === "high",
+        ),
+      ).toBe(true);
+    });
+
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-budget",
+      prompt: {
+        clientMessageId: "cm-huge",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "USER_PAYLOAD_".repeat(12_000) + "\nEND_USER_MARKER" }], // 156,000+ chars
+        },
+      },
+    });
+
+    await vi.waitFor(() => {
+      const turnEv = events.find(
+        (e) => e.type === "session.turn" && e.sessionId === "sess-budget" && (e.state === "completed" || e.state === "failed"),
+      );
+      expect(turnEv).toMatchObject({ type: "session.turn", state: "completed" });
+    });
+
+    expect(capturedPrompt.length).toBeGreaterThan(0);
+    expect(capturedPrompt.length).toBeLessThanOrEqual(GEM_MAX_PROMPT_CHARS);
+    expect(capturedPrompt).toContain("=== CLIENT TOOLS (LOCAL DESKTOP HOST) ===");
+    expect(capturedPrompt).toContain("END_USER_MARKER");
+
+    await conn.close();
+    await accounts.close();
   });
 });
 

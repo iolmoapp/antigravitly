@@ -40,7 +40,9 @@ import {
   unsyncHarnessRpc,
   updateAccountRpc,
   updateSettingsRpc,
+  updateToolsRpc,
   type AccountSummary,
+  type HarnessId,
 } from "./shared/contracts";
 import { isGeminiWebHarnessModel } from "./shared/models";
 import { createAccountManager } from "./server/accounts";
@@ -53,6 +55,7 @@ import { createHarnessManager } from "./server/harnesses";
 import { checkPiHealth, ensurePiInstalled } from "./server/pi";
 import { createAntigravitlyProvider } from "./server/provider";
 import { createSettingsStore, resolvePluginDataRoot } from "./server/settings";
+import { checkHarnessCliHealth, updateInstalledCliTools } from "./server/updater";
 import {
   createAntigravitlyUsageSource,
   createExtraAntigravityUsageSource,
@@ -417,15 +420,19 @@ export default function contribute(server: PluginServerContext) {
       );
     });
 
-  server.handle(envStatusRpc, async () => {
+  async function readFullEnvStatus() {
     const settings = await settingsStore.read();
-    const [health, agyHealth, piHealth] = await Promise.all([
+    const [health, agyHealth, piHealth, opencodeHealth, codexHealth] = await Promise.all([
       checkGemHealth(dataRoot, settings.gemBinaryPath),
       antigravity.checkHealth(),
       checkPiHealth(),
+      checkHarnessCliHealth("opencode"),
+      checkHarnessCliHealth("codex"),
     ]);
-    return { health, agyHealth, piHealth, settings };
-  });
+    return { health, agyHealth, piHealth, opencodeHealth, codexHealth, settings };
+  }
+
+  server.handle(envStatusRpc, async () => readFullEnvStatus());
 
   // Runs only the specific CLI installer(s) the user explicitly approved via the confirmation UI.
   server.handle(ensureDepsRpc, async ({ approved, tools }, { paseo }) => {
@@ -440,10 +447,12 @@ export default function contribute(server: PluginServerContext) {
     const wantAgy = tools.includes("agy");
     const wantPi = tools.includes("pi");
 
-    const [gemInstallRes, agyHealth, piHealth] = await Promise.all([
+    const [gemInstallRes, agyHealth, piHealth, opencodeHealth, codexHealth] = await Promise.all([
       wantGem ? ensureGemInstalled(dataRoot).catch(() => null) : Promise.resolve(null),
       wantAgy ? antigravity.ensureInstalled() : antigravity.checkHealth(),
       wantPi ? ensurePiInstalled() : checkPiHealth(),
+      checkHarnessCliHealth("opencode"),
+      checkHarnessCliHealth("codex"),
     ]);
     const health = await checkGemHealth(dataRoot, settings.gemBinaryPath);
     if (gemInstallRes?.autoInstalled) {
@@ -453,20 +462,64 @@ export default function contribute(server: PluginServerContext) {
       await harnesses.resyncEnabledIfAuto().catch(() => {});
       void paseo.providers.refresh({ providers: ["pi"] }).catch(() => {});
     }
-    return { health, agyHealth, piHealth, settings };
+    return { health, agyHealth, piHealth, opencodeHealth, codexHealth, settings };
+  });
+
+  // Explicit user-triggered updater: updates already-installed CLIs via their native update commands
+  // (never installs missing tools) and re-syncs installed harnesses.
+  server.handle(updateToolsRpc, async ({ approved, tools }, { paseo }) => {
+    if (approved !== true || tools.length === 0) {
+      throw new AntigravitlyError(
+        "UPSTREAM_ERROR",
+        "Explicit user approval is required before updating CLI tools.",
+      );
+    }
+    const settings = await settingsStore.read();
+    const results = await updateInstalledCliTools(tools, {
+      customGemBinaryPath: settings.gemBinaryPath,
+    });
+
+    const resyncedHarnesses: HarnessId[] = [];
+    const gw = await gateway.readInternalCredentials().catch(() => null);
+    if (gw?.apiKey) {
+      const { harnesses: allHarnesses } = await harnesses.list().catch(() => ({ harnesses: [] }));
+      const toResync = allHarnesses
+        .filter(
+          (h) =>
+            h.installed &&
+            (h.enabled || h.status === "synced" || h.status === "out_of_sync"),
+        )
+        .map((h) => h.id);
+      if (toResync.length > 0) {
+        const synced = await harnesses.sync(toResync).catch(() => []);
+        for (const item of synced) resyncedHarnesses.push(item.harness.id);
+      }
+    }
+
+    const providersToRefresh: string[] = [];
+    if (tools.includes("agy")) providersToRefresh.push("antigravity");
+    if (tools.includes("gem")) providersToRefresh.push(PROVIDER_ID);
+    if (tools.includes("pi")) providersToRefresh.push("pi");
+    if (tools.includes("opencode")) providersToRefresh.push("opencode");
+    if (tools.includes("codex")) providersToRefresh.push("codex");
+    if (providersToRefresh.length > 0) {
+      void paseo.providers.refresh({ providers: providersToRefresh }).catch(() => {});
+    }
+
+    const envSnapshot = await readFullEnvStatus();
+    return {
+      results,
+      resyncedHarnesses,
+      ...envSnapshot,
+    };
   });
 
   server.handle(updateSettingsRpc, async (input) => {
-    const settings = await settingsStore.update(input);
-    const [health, agyHealth, piHealth] = await Promise.all([
-      checkGemHealth(dataRoot, settings.gemBinaryPath),
-      antigravity.checkHealth(),
-      checkPiHealth(),
-    ]);
+    await settingsStore.update(input);
     if (input.piWireApi !== undefined) {
       await harnesses.resyncEnabledIfAuto().catch(() => {});
     }
-    return { health, agyHealth, piHealth, settings };
+    return readFullEnvStatus();
   });
 
   server.handle(listBrowsersRpc, async () => {

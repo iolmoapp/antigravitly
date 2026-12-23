@@ -194,6 +194,28 @@ export const INSTALLABLE_TOOL_IDS = ["gem", "agy", "pi"] as const;
 export const installableToolIdSchema = z.enum(INSTALLABLE_TOOL_IDS);
 export type InstallableToolId = z.output<typeof installableToolIdSchema>;
 
+export const UPDATABLE_TOOL_IDS = ["agy", "gem", "pi", "opencode", "codex"] as const;
+export const updatableToolIdSchema = z.enum(UPDATABLE_TOOL_IDS);
+export type UpdatableToolId = z.output<typeof updatableToolIdSchema>;
+
+export const cliToolHealthSchema = z.object({
+  available: z.boolean(),
+  version: z.string().nullable(),
+  resolvedPath: z.string().nullable(),
+});
+export type CliToolHealth = z.output<typeof cliToolHealthSchema>;
+
+export const toolUpdateResultSchema = z.object({
+  tool: updatableToolIdSchema,
+  label: z.string(),
+  command: z.string(),
+  status: z.enum(["updated", "up_to_date", "not_installed", "failed"]),
+  previousVersion: z.string().nullable(),
+  currentVersion: z.string().nullable(),
+  message: z.string(),
+});
+export type ToolUpdateResult = z.output<typeof toolUpdateResultSchema>;
+
 export interface InstallableCliDescriptor {
   id: InstallableToolId;
   name: string;
@@ -415,6 +437,8 @@ export const envStatusRpc = defineRpc({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
     piHealth: piHealthSchema,
+    opencodeHealth: cliToolHealthSchema.optional(),
+    codexHealth: cliToolHealthSchema.optional(),
     settings: pluginSettingsSchema,
   }),
 });
@@ -429,6 +453,26 @@ export const ensureDepsRpc = defineRpc({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
     piHealth: piHealthSchema,
+    opencodeHealth: cliToolHealthSchema.optional(),
+    codexHealth: cliToolHealthSchema.optional(),
+    settings: pluginSettingsSchema,
+  }),
+});
+
+export const updateToolsRpc = defineRpc({
+  name: "env.update-tools",
+  input: z.object({
+    approved: z.literal(true),
+    tools: z.array(updatableToolIdSchema).min(1).max(5),
+  }),
+  output: z.object({
+    results: z.array(toolUpdateResultSchema),
+    resyncedHarnesses: z.array(harnessIdSchema),
+    health: gemHealthSchema,
+    agyHealth: agyHealthSchema,
+    piHealth: piHealthSchema,
+    opencodeHealth: cliToolHealthSchema.optional(),
+    codexHealth: cliToolHealthSchema.optional(),
     settings: pluginSettingsSchema,
   }),
 });
@@ -452,6 +496,8 @@ export const updateSettingsRpc = defineRpc({
     health: gemHealthSchema,
     agyHealth: agyHealthSchema,
     piHealth: piHealthSchema,
+    opencodeHealth: cliToolHealthSchema.optional(),
+    codexHealth: cliToolHealthSchema.optional(),
     settings: pluginSettingsSchema,
   }),
 });

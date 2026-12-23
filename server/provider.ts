@@ -40,6 +40,9 @@ import {
 } from "./gem/mcp-client";
 import {
   buildToolSystemInstruction,
+  compactTextMiddle,
+  fitPromptSectionsWithinLimit,
+  GEM_MAX_PROMPT_CHARS,
   GemStreamingToolParser,
   type NormalizedToolDef,
   type ParsedToolCall,
@@ -1039,6 +1042,104 @@ export function createAntigravitlyProvider(
 
         const maxRounds = toolsEnabled ? MAX_AGENT_TOOL_ROUNDS : 1;
 
+        const buildBoundedEffectivePrompt = (
+          pinnedToolSections: string[],
+          roundToolSteps: string[],
+        ): string => {
+          const continueCue =
+            roundToolSteps.length > 0
+              ? "[System]\nContinue working toward the user's request using the tool outputs above. Emit another tool call if more actions are needed, or provide your final answer cleanly."
+              : "";
+          const pinnedLen = pinnedToolSections.reduce((sum, s) => sum + s.length + 2, 0);
+          const cueLen = continueCue ? continueCue.length + 2 : 0;
+          const totalBudget = GEM_MAX_PROMPT_CHARS - pinnedLen - cueLen;
+
+          const skillsBlock = session.skillsPrompt
+            ? compactTextMiddle(session.skillsPrompt, Math.min(20_000, Math.floor(totalBudget * 0.14)))
+            : "";
+          const rawSystem = session.systemPrompt?.trim() ? `[System]\n${session.systemPrompt.trim()}` : "";
+          const systemBlock = rawSystem
+            ? compactTextMiddle(rawSystem, Math.min(60_000, Math.floor(totalBudget * 0.35)))
+            : "";
+
+          const fixedHeaderLen =
+            (skillsBlock ? skillsBlock.length + 2 : 0) + (systemBlock ? systemBlock.length + 2 : 0);
+          const dynamicBudget = Math.max(8_000, totalBudget - fixedHeaderLen);
+
+          // Reserve generous space for the current user prompt (compacting only if extremely large).
+          const maxUserChars =
+            roundToolSteps.length > 0
+              ? Math.max(12_000, Math.floor(dynamicBudget * 0.45))
+              : Math.max(20_000, Math.floor(dynamicBudget * 0.72));
+          const userBlock = `[User]\n${compactTextMiddle(promptText, maxUserChars)}`;
+
+          // Compact older tool outputs inside this turn first so multi-round agentic loops stay
+          // well under Gemini Web's 200,000-character ceiling without dropping recent results.
+          let fittedToolSteps = [...roundToolSteps];
+          const toolBudget = Math.max(0, dynamicBudget - userBlock.length - 4);
+          const sumSteps = (steps: readonly string[]) =>
+            steps.reduce((acc, step, idx) => acc + step.length + (idx > 0 ? 2 : 0), 0);
+
+          if (fittedToolSteps.length > 0 && sumSteps(fittedToolSteps) > toolBudget) {
+            // Pass 1: shrink earlier tool outputs (all except the latest 2) to 4,000 chars.
+            for (let idx = 0; idx < fittedToolSteps.length - 2 && sumSteps(fittedToolSteps) > toolBudget; idx++) {
+              fittedToolSteps[idx] = compactTextMiddle(fittedToolSteps[idx]!, 4_000);
+            }
+            // Pass 2: shrink earlier tool outputs further to 1,200 chars.
+            for (let idx = 0; idx < fittedToolSteps.length - 1 && sumSteps(fittedToolSteps) > toolBudget; idx++) {
+              fittedToolSteps[idx] = compactTextMiddle(fittedToolSteps[idx]!, 1_200);
+            }
+            // Pass 3: keep newest tool outputs that fit within toolBudget.
+            if (sumSteps(fittedToolSteps) > toolBudget) {
+              const kept: string[] = [];
+              let used = 0;
+              let omitted = 0;
+              for (let idx = fittedToolSteps.length - 1; idx >= 0; idx--) {
+                const step = fittedToolSteps[idx]!;
+                const sep = kept.length > 0 ? 2 : 0;
+                if (used + step.length + sep <= toolBudget - 120) {
+                  kept.unshift(step);
+                  used += step.length + sep;
+                } else if (kept.length === 0) {
+                  kept.unshift(compactTextMiddle(step, Math.max(1_000, toolBudget - 120)));
+                  omitted += idx;
+                  break;
+                } else {
+                  omitted += idx + 1;
+                  break;
+                }
+              }
+              fittedToolSteps =
+                omitted > 0
+                  ? [
+                      `[...${omitted} earlier tool step(s) omitted to fit Gemini's 200,000-character prompt limit...]`,
+                      ...kept,
+                    ]
+                  : kept;
+            }
+          }
+
+          const usedByDynamic =
+            userBlock.length + (fittedToolSteps.length > 0 ? sumSteps(fittedToolSteps) + 2 : 0);
+          const priorBudget = Math.min(60_000, Math.max(0, dynamicBudget - usedByDynamic - 4));
+          const priorText = buildBaseTranscript(Math.max(0, 60_000 - priorBudget));
+
+          const orderedSections = [
+            ...pinnedToolSections,
+            ...(skillsBlock ? [skillsBlock] : []),
+            ...(systemBlock ? [systemBlock] : []),
+            ...(priorText ? [priorText] : []),
+            userBlock,
+            ...fittedToolSteps,
+            ...(continueCue ? [continueCue] : []),
+          ];
+          return fitPromptSectionsWithinLimit(
+            orderedSections,
+            GEM_MAX_PROMPT_CHARS,
+            pinnedToolSections.length,
+          );
+        };
+
         for (let round = 0; round < maxRounds; round++) {
           if (abort.signal.aborted) {
             throw new Error("Request canceled.");
@@ -1050,9 +1151,9 @@ export function createAntigravitlyProvider(
           const nonce = toolsEnabled ? randomBytes(4).toString("hex") : null;
           const parser = nonce ? new GemStreamingToolParser(nonce, allowedToolNames) : null;
 
-          const sections: string[] = [];
+          const pinnedToolSections: string[] = [];
           if (nonce) {
-            sections.push(
+            pinnedToolSections.push(
               buildToolSystemInstruction(activeToolDefs, nonce, undefined, {
                 cwd: session.cwd,
               }),
@@ -1061,27 +1162,12 @@ export function createAntigravitlyProvider(
               const mcpLines = connectedMcpServers.map(
                 (s) => `- ${s.name}${s.description ? `: ${s.description}` : ""}`,
               );
-              sections.push(
+              pinnedToolSections.push(
                 `[Connected MCP Servers]\nUse mcp_list_tools(server) to inspect schemas and mcp_call_tool(server, tool, arguments) to invoke tools:\n${mcpLines.join("\n")}`,
               );
             }
           }
-          if (session.skillsPrompt) {
-            sections.push(session.skillsPrompt);
-          }
-          if (session.systemPrompt?.trim()) {
-            sections.push(`[System]\n${session.systemPrompt.trim()}`);
-          }
-          const priorText = buildBaseTranscript(promptText.length + turnToolSteps.join("\n").length + 4000);
-          if (priorText) sections.push(priorText);
-          sections.push(`[User]\n${promptText}`);
-          if (turnToolSteps.length > 0) {
-            sections.push(turnToolSteps.join("\n\n"));
-            sections.push(
-              "[System]\nContinue working toward the user's request using the tool outputs above. Emit another tool call if more actions are needed, or provide your final answer cleanly.",
-            );
-          }
-          const effectivePrompt = sections.join("\n\n");
+          const effectivePrompt = buildBoundedEffectivePrompt(pinnedToolSections, turnToolSteps);
           turnInputTokens += estimateTokens(effectivePrompt);
 
           let seenAccLen = 0;
@@ -1539,8 +1625,18 @@ export function createAntigravitlyProvider(
               nextEffort = "high";
             } else {
               const parsedEffort = effortSchema.safeParse(changes.thinkingOption);
-              if (!parsedEffort.success) throw new Error("Unsupported thinking effort option.");
-              nextEffort = parsedEffort.data;
+              if (parsedEffort.success) {
+                nextEffort = parsedEffort.data;
+              } else if (
+                changes.thinkingOption === "xhigh" ||
+                changes.thinkingOption === "max" ||
+                changes.thinkingOption === "extra"
+              ) {
+                // Gracefully normalize legacy or cross-harness Extra/Max thinking selections to High.
+                nextEffort = "high";
+              } else {
+                throw new Error("Unsupported thinking effort option.");
+              }
             }
           }
 

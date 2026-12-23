@@ -1,6 +1,7 @@
 export type AntigravitlyErrorCode =
   | "GEM_NOT_FOUND"
   | "GEM_INVALID_PATH"
+  | "AGY_NOT_INSTALLED"
   | "KEYCHAIN_DENIED"
   | "APP_BOUND_ENCRYPTION"
   | "BROWSER_COOKIE_BLOCKED"

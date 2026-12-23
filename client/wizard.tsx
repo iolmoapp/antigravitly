@@ -27,6 +27,7 @@ interface ConnectionWizardProps {
   compact: boolean;
   platform: HostPlatform;
   agyAvailable: boolean;
+  onRequestInstallAgy: () => void;
   onConnected: () => void;
   onClose: () => void;
 }
@@ -36,6 +37,7 @@ export function ConnectionWizard({
   compact,
   platform,
   agyAvailable,
+  onRequestInstallAgy,
   onConnected,
   onClose,
 }: ConnectionWizardProps) {
@@ -141,9 +143,7 @@ export function ConnectionWizard({
         { variant: "success" },
       );
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
-      const needAgy = agyAvailable
-        ? res.accounts.filter((acc) => !acc.antigravity?.connected)
-        : [];
+      const needAgy = res.accounts.filter((acc) => !acc.antigravity?.connected);
       if (needAgy.length > 0) {
         setPendingAgyAccounts(needAgy);
         setErrorText("");
@@ -196,7 +196,7 @@ export function ConnectionWizard({
       setCurlInput("");
       setCurlInspect(null);
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
-      if (agyAvailable && !res.account.antigravity?.connected) {
+      if (!res.account.antigravity?.connected) {
         setPendingAgyAccounts([res.account]);
         setErrorText("");
       } else {
@@ -217,7 +217,14 @@ export function ConnectionWizard({
         setAgyUrls((prev) => ({ ...prev, [accountId]: res.authUrl }));
       }
     },
-    onError: (err) => setErrorText(err instanceof Error ? err.message : "Antigravity login failed."),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : "Antigravity login failed.";
+      if (/not installed/i.test(msg)) {
+        onRequestInstallAgy();
+        return;
+      }
+      setErrorText(msg);
+    },
   });
 
   const agyCompleteMut = useMutation({
@@ -367,15 +374,35 @@ export function ConnectionWizard({
                 </View>
 
                 {!linked && !authUrl ? (
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    <ActionButton
-                      label={agyStartMut.isPending ? "Preparing..." : "Authorize Antigravity"}
-                      icon="KeyRound"
-                      variant="primary"
-                      disabled={agyStartMut.isPending}
-                      onPress={() => agyStartMut.mutate(acc.id)}
-                      theme={theme}
-                    />
+                  <View style={{ gap: 6 }}>
+                    {!agyAvailable ? (
+                      <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                        Antigravity CLI (agy) is not installed yet. Click below to review and
+                        approve installing agy first (or decline to skip Antigravity pairing).
+                      </Text>
+                    ) : null}
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                      <ActionButton
+                        label={
+                          !agyAvailable
+                            ? "Approve & Install agy to Authorize..."
+                            : agyStartMut.isPending
+                              ? "Preparing..."
+                              : "Authorize Antigravity"
+                        }
+                        icon="KeyRound"
+                        variant="primary"
+                        disabled={agyStartMut.isPending}
+                        onPress={() => {
+                          if (!agyAvailable) {
+                            onRequestInstallAgy();
+                            return;
+                          }
+                          agyStartMut.mutate(acc.id);
+                        }}
+                        theme={theme}
+                      />
+                    </View>
                   </View>
                 ) : null}
 

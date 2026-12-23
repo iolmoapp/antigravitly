@@ -739,15 +739,11 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     accountId: string,
     expectedEmail: string,
   ): Promise<{ authUrl: string; alreadySignedInEmail: string | null }> {
-    let bin = await resolveAgyBinary();
-    if (!bin) {
-      await ensureInstalled();
-      bin = await resolveAgyBinary();
-    }
+    const bin = await resolveAgyBinary();
     if (!bin) {
       throw new AntigravitlyError(
-        "UPSTREAM_ERROR",
-        "Could not auto-install Antigravity CLI (agy) on the Paseo daemon host. Check network access and try again.",
+        "AGY_NOT_INSTALLED",
+        "Antigravity CLI (agy) is not installed. Review and approve installing agy in Runtime & CLI Health in Antigravitly Settings before starting sign-in.",
       );
     }
 

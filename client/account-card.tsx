@@ -38,6 +38,7 @@ interface AccountCardProps {
   compact: boolean;
   quotaDisplayMode: QuotaDisplayMode;
   agyAvailable: boolean;
+  onRequestInstallAgy: () => void;
   onChanged: () => void;
 }
 
@@ -140,6 +141,7 @@ export function AccountCard({
   compact,
   quotaDisplayMode,
   agyAvailable,
+  onRequestInstallAgy,
   onChanged,
 }: AccountCardProps) {
   const colors = theme.colors;
@@ -388,7 +390,14 @@ export function AccountCard({
         setAgyCodeDraft("");
       }
     },
-    onError: (err) => setCardError(cleanRpcError(err)),
+    onError: (err) => {
+      const msg = cleanRpcError(err);
+      if (/not installed/i.test(msg)) {
+        onRequestInstallAgy();
+        return;
+      }
+      setCardError(msg);
+    },
   });
 
   const agyCompleteMut = useMutation({
@@ -621,47 +630,64 @@ export function AccountCard({
         ) : null}
 
         {/* Antigravity (`agy`) Quota Box */}
-        {agyAvailable ? (
+        <View
+          style={{
+            flex: 1,
+            padding: 12,
+            borderRadius: 10,
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            gap: 10,
+          }}
+        >
           <View
             style={{
-              flex: 1,
-              padding: 12,
-              borderRadius: 10,
-              backgroundColor: colors.surface0,
-              borderWidth: 1,
-              borderColor: colors.border,
-              gap: 10,
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 6,
             }}
           >
-            <View
-              style={{
-                flexDirection: "row",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 6,
-              }}
-            >
-              <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
-                Antigravity Quota
-                {agyLink?.mode === "system"
-                  ? " · System Login"
-                  : agyLink?.mode === "isolated"
-                    ? " · Multi-Account"
-                    : ""}
-              </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-                {agyConnected
+            <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "700" }}>
+              Antigravity Quota
+              {agyLink?.mode === "system"
+                ? " · System Login"
+                : agyLink?.mode === "isolated"
+                  ? " · Multi-Account"
+                  : ""}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+              {!agyAvailable
+                ? "agy CLI not installed"
+                : agyConnected
                   ? agyUsageQuery.isFetching
                     ? "Checking..."
                     : agyUsageQuery.data
                       ? `Checked ${formatRelativeTime(agyUsageQuery.data.checkedAt)}`
                       : ""
                   : "Not connected"}
-              </Text>
-            </View>
+            </Text>
+          </View>
 
-            {agyConnected ? (
+          {!agyAvailable ? (
+            <View style={{ gap: 8 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 18 }}>
+                Antigravity CLI (agy) is required to sign in and track Antigravity quotas for{" "}
+                {account.email}. Review and approve installing agy before starting login.
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ActionButton
+                  label="Connect Antigravity"
+                  icon="KeyRound"
+                  variant="primary"
+                  onPress={onRequestInstallAgy}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          ) : agyConnected ? (
               <>
                 {agyUsageQuery.data?.windows.map((win) => (
                   <QuotaBar
@@ -789,7 +815,6 @@ export function AccountCard({
               </View>
             )}
           </View>
-        ) : null}
       </View>
 
       {/* Hydrated Available Models */}
