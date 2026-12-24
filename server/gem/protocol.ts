@@ -211,6 +211,18 @@ export function gemHttpRequest(
         else if (encoding === "br") stream = res.pipe(createBrotliDecompress());
         else if (encoding === "deflate") stream = res.pipe(createInflate());
 
+        let settled = false;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        // Attach error handler to the raw response too; pipe() does not forward source errors.
+        if (stream !== res) {
+          res.on("error", fail);
+        }
+
         const chunks: Buffer[] = [];
         let total = 0;
         stream.on("data", (c: Buffer) => {
@@ -218,13 +230,12 @@ export function gemHttpRequest(
           if (total <= MAX_RESPONSE_BODY_BYTES) chunks.push(c);
         });
         stream.on("end", () => {
+          if (settled) return;
+          settled = true;
           cleanup();
           resolve({ status, headers: rawHeaders, text: Buffer.concat(chunks).toString("utf8") });
         });
-        stream.on("error", (err) => {
-          cleanup();
-          reject(err);
-        });
+        stream.on("error", fail);
       },
     );
 

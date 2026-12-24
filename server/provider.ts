@@ -26,7 +26,7 @@ import {
 } from "../shared/contracts";
 import { buildAccessibleGeminiModels, type AccessibleGeminiModel } from "../shared/models";
 import { conversationCursorSchema, type AccountManager } from "./accounts";
-import { toPublicDiagnostic } from "./errors";
+import { AntigravitlyError, toPublicDiagnostic } from "./errors";
 import {
   buildPendingToolCallDetail,
   executeLocalTool,
@@ -88,8 +88,46 @@ export function normalizeLegacyReplayMessageText(text: string): string {
   return text.replace(LEGACY_SINGLE_NEWLINE_ATTACHMENT_RE, "$1\n\n");
 }
 
-const MAX_AGENT_TOOL_ROUNDS = 12;
+export const MAX_AGENT_TOOL_ROUNDS = 250;
 const GEMINI_CONTEXT_WINDOW_MAX_TOKENS = 1_000_000;
+const TRANSIENT_ROUND_RETRY_CODES = new Set([
+  "NETWORK_ERROR",
+  "TIMEOUT",
+  "UPSTREAM_ERROR",
+  "RATE_LIMITED",
+]);
+const DEFAULT_ROUND_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
+
+function isRetryableRoundError(error: unknown): boolean {
+  if (error instanceof AntigravitlyError) {
+    return TRANSIENT_ROUND_RETRY_CODES.has(error.code);
+  }
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("socket hang up") ||
+    msg.includes("epipe") ||
+    msg.includes("timed out") ||
+    msg.includes("network")
+  );
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw new Error("Request canceled.");
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Request canceled."));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function estimateTokens(text: string): number {
   if (!text) return 0;
@@ -485,7 +523,11 @@ export function createAntigravitlyProvider(
   accounts: AccountManager,
   settingsStore: SettingsStore,
   sessionsDir: string,
-  options: { onAccountsRecovered?: () => void } = {},
+  options: {
+    onAccountsRecovered?: () => void;
+    maxAgentToolRounds?: number;
+    roundRetryDelaysMs?: readonly number[];
+  } = {},
 ) {
   const activeSessionKeys = new Set<string>();
   const openConnections = new Set<ProviderConnection>();
@@ -565,7 +607,7 @@ export function createAntigravitlyProvider(
       const models = await listCatalogModels();
       return JSON.stringify({
         label: "Gemini",
-        icon: "assets/gemini.svg",
+        icon: "assets/gemini.svg#muted-v2",
         models: models.map(({ id, label }) => [id, label]),
         modes: ANTIGRAVITLY_MODES.map(({ id, label }) => [id, label]),
         thinking: THINKING_OPTIONS.map(({ id, label }) => [id, label]),
@@ -1041,16 +1083,24 @@ export function createAntigravitlyProvider(
             : LOCAL_TOOL_DEFINITIONS;
         const allowedToolNames = new Set(activeToolDefs.map((t) => t.name));
 
-        const maxRounds = toolsEnabled ? MAX_AGENT_TOOL_ROUNDS : 1;
+        const configuredMaxRounds = Math.max(
+          1,
+          Math.floor(options.maxAgentToolRounds ?? MAX_AGENT_TOOL_ROUNDS),
+        );
+        const roundRetryDelays = options.roundRetryDelaysMs ?? DEFAULT_ROUND_RETRY_DELAYS_MS;
+        const maxRounds = toolsEnabled ? configuredMaxRounds : 1;
 
         const buildBoundedEffectivePrompt = (
           pinnedToolSections: string[],
           roundToolSteps: string[],
+          customContinueCue?: string,
         ): string => {
           const continueCue =
-            roundToolSteps.length > 0
-              ? "[System]\nContinue working toward the user's request using the tool outputs above. Emit another tool call if more actions are needed, or provide your final answer cleanly."
-              : "";
+            customContinueCue !== undefined
+              ? customContinueCue
+              : roundToolSteps.length > 0
+                ? "[System]\nContinue working toward the user's request using the tool outputs above. Emit another tool call if more actions are needed, or provide your final answer cleanly."
+                : "";
           const pinnedLen = pinnedToolSections.reduce((sum, s) => sum + s.length + 2, 0);
           const cueLen = continueCue ? continueCue.length + 2 : 0;
           const totalBudget = GEM_MAX_PROMPT_CHARS - pinnedLen - cueLen;
@@ -1141,16 +1191,21 @@ export function createAntigravitlyProvider(
           );
         };
 
-        for (let round = 0; round < maxRounds; round++) {
+        const executeModelRound = async (params: {
+          roundIndex: number;
+          allowTools: boolean;
+          customContinueCue?: string;
+        }): Promise<ParsedToolCall[]> => {
           if (abort.signal.aborted) {
             throw new Error("Request canceled.");
           }
           roundsExecuted++;
 
-          const reasoningId = round === 0 ? `reasoning:${turnId}` : `reasoning:${turnId}:r${round}`;
-          const assistantId = round === 0 ? `assistant:${turnId}` : `assistant:${turnId}:r${round}`;
-          const nonce = toolsEnabled ? randomBytes(4).toString("hex") : null;
-          const parser = nonce ? new GemStreamingToolParser(nonce, allowedToolNames) : null;
+          const reasoningId =
+            params.roundIndex === 0 ? `reasoning:${turnId}` : `reasoning:${turnId}:r${params.roundIndex}`;
+          const assistantId =
+            params.roundIndex === 0 ? `assistant:${turnId}` : `assistant:${turnId}:r${params.roundIndex}`;
+          const nonce = params.allowTools ? randomBytes(4).toString("hex") : null;
 
           const pinnedToolSections: string[] = [];
           if (nonce) {
@@ -1168,80 +1223,106 @@ export function createAntigravitlyProvider(
               );
             }
           }
-          const effectivePrompt = buildBoundedEffectivePrompt(pinnedToolSections, turnToolSteps);
+          const effectivePrompt = buildBoundedEffectivePrompt(
+            pinnedToolSections,
+            turnToolSteps,
+            params.customContinueCue,
+          );
           turnInputTokens += estimateTokens(effectivePrompt);
 
-          let seenAccLen = 0;
+          let result: Awaited<ReturnType<AccountManager["streamTurn"]>> | null = null;
           let visibleProse = "";
-          const roundToolCalls: ParsedToolCall[] = [];
+          let roundToolCalls: ParsedToolCall[] = [];
 
-          const result = await accounts.streamTurn(accountId, effectivePrompt, abort.signal, {
-            modelId: turnModelArg,
-            effort,
-            featureMode: "auto",
-            onThought(thoughtText) {
-              if (!settings.showThinking || abort.signal.aborted) return;
-              emit({
-                type: "timeline.item",
-                sessionId,
-                item: { type: "reasoning", id: reasoningId, text: thoughtText },
-              });
-            },
-            onTextDelta(accumulatedText) {
-              if (abort.signal.aborted) return;
-              if (parser) {
-                const delta =
-                  accumulatedText.length >= seenAccLen
-                    ? accumulatedText.slice(seenAccLen)
-                    : accumulatedText;
-                seenAccLen = accumulatedText.length;
-                if (!delta) return;
-                const parsed = parser.feed(delta);
-                if (parsed.textDelta) {
-                  visibleProse += parsed.textDelta;
-                  if (visibleProse.trim()) {
+          for (let attempt = 0; attempt <= roundRetryDelays.length; attempt++) {
+            const parser = nonce ? new GemStreamingToolParser(nonce, allowedToolNames) : null;
+            let seenAccLen = 0;
+            visibleProse = "";
+            roundToolCalls = [];
+            try {
+              result = await accounts.streamTurn(accountId, effectivePrompt, abort.signal, {
+                modelId: turnModelArg,
+                effort,
+                featureMode: "auto",
+                onThought(thoughtText) {
+                  if (!settings.showThinking || abort.signal.aborted) return;
+                  emit({
+                    type: "timeline.item",
+                    sessionId,
+                    item: { type: "reasoning", id: reasoningId, text: thoughtText },
+                  });
+                },
+                onTextDelta(accumulatedText) {
+                  if (abort.signal.aborted) return;
+                  if (parser) {
+                    const delta =
+                      accumulatedText.length >= seenAccLen
+                        ? accumulatedText.slice(seenAccLen)
+                        : accumulatedText;
+                    seenAccLen = accumulatedText.length;
+                    if (!delta) return;
+                    const parsed = parser.feed(delta);
+                    if (parsed.textDelta) {
+                      visibleProse += parsed.textDelta;
+                      if (visibleProse.trim()) {
+                        emit({
+                          type: "timeline.item",
+                          sessionId,
+                          item: { type: "assistant_message", id: assistantId, text: visibleProse.trimStart() },
+                        });
+                      }
+                    }
+                    if (parsed.toolCalls.length > 0) {
+                      roundToolCalls.push(...parsed.toolCalls);
+                    }
+                  } else {
+                    visibleProse = accumulatedText;
                     emit({
                       type: "timeline.item",
                       sessionId,
-                      item: { type: "assistant_message", id: assistantId, text: visibleProse.trimStart() },
+                      item: { type: "assistant_message", id: assistantId, text: accumulatedText },
                     });
                   }
-                }
-                if (parsed.toolCalls.length > 0) {
-                  roundToolCalls.push(...parsed.toolCalls);
-                }
-              } else {
-                visibleProse = accumulatedText;
-                emit({
-                  type: "timeline.item",
-                  sessionId,
-                  item: { type: "assistant_message", id: assistantId, text: accumulatedText },
-                });
-              }
-            },
-          });
+                },
+              });
 
-          if (abort.signal.aborted) {
-            throw new Error("Request canceled.");
+              if (abort.signal.aborted) {
+                throw new Error("Request canceled.");
+              }
+
+              if (parser) {
+                // Feed any unstreamed tail from result.text then flush the tag buffer.
+                if (result.text.length > seenAccLen) {
+                  const rem = parser.feed(result.text.slice(seenAccLen));
+                  if (rem.textDelta) visibleProse += rem.textDelta;
+                  if (rem.toolCalls.length > 0) roundToolCalls.push(...rem.toolCalls);
+                }
+                const tail = parser.flush();
+                if (tail.textDelta) visibleProse += tail.textDelta;
+                if (tail.toolCalls.length > 0) roundToolCalls.push(...tail.toolCalls);
+              } else {
+                visibleProse = result.text;
+              }
+              break;
+            } catch (err) {
+              if (
+                abort.signal.aborted ||
+                attempt >= roundRetryDelays.length ||
+                !isRetryableRoundError(err)
+              ) {
+                throw err;
+              }
+              await sleepAbortable(roundRetryDelays[attempt]!, abort.signal);
+            }
+          }
+
+          if (!result) {
+            throw new AntigravitlyError("UPSTREAM_ERROR", "Gemini Web failed to produce a response.");
           }
 
           if (result.modelDisplay) lastModelDisplay = result.modelDisplay;
           totalElapsedSeconds += result.elapsedSeconds;
           turnOutputTokens += estimateTokens(result.text) + estimateTokens(result.thoughts ?? "");
-
-          if (parser) {
-            // Feed any unstreamed tail from result.text then flush the tag buffer.
-            if (result.text.length > seenAccLen) {
-              const rem = parser.feed(result.text.slice(seenAccLen));
-              if (rem.textDelta) visibleProse += rem.textDelta;
-              if (rem.toolCalls.length > 0) roundToolCalls.push(...rem.toolCalls);
-            }
-            const tail = parser.flush();
-            if (tail.textDelta) visibleProse += tail.textDelta;
-            if (tail.toolCalls.length > 0) roundToolCalls.push(...tail.toolCalls);
-          } else {
-            visibleProse = result.text;
-          }
 
           if (settings.showThinking && result.thoughts) {
             const reasoningMessage: StoredMessage = {
@@ -1273,6 +1354,17 @@ export function createAntigravitlyProvider(
               item: toTimelineItem(assistantMessage),
             });
           }
+
+          return roundToolCalls;
+        };
+
+        let hitRoundCeiling = false;
+
+        for (let round = 0; round < maxRounds; round++) {
+          const roundToolCalls = await executeModelRound({
+            roundIndex: round,
+            allowTools: toolsEnabled,
+          });
 
           if (!toolsEnabled || roundToolCalls.length === 0) {
             break;
@@ -1425,6 +1517,21 @@ export function createAntigravitlyProvider(
               `[Assistant called tool ${tc.name}]: ${tc.argumentsJson}\n[Tool Output ${tc.name}]:\n${clippedOutput}`,
             );
           }
+
+          if (round === maxRounds - 1) {
+            hitRoundCeiling = true;
+          }
+        }
+
+        // If the safety round cap is ever hit while tool calls were still pending, run one final
+        // synthesis round without tool tags so Gemini always delivers a wrap-up response instead of stopping silently.
+        if (hitRoundCeiling && !abort.signal.aborted) {
+          await executeModelRound({
+            roundIndex: maxRounds,
+            allowTools: false,
+            customContinueCue:
+              "[System]\nMaximum tool-call rounds for this turn reached. Do not call any more tools. Summarize everything completed so far and state any remaining work clearly.",
+          });
         }
 
         const turnElapsedMs = Math.max(1, Date.now() - turnStartedAtMs);

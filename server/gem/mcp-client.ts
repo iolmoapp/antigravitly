@@ -40,6 +40,18 @@ class StdioMcpConnection {
     });
     this.child = child;
     this.initialized = false;
+    const failAll = (reason: string) => {
+      for (const [id, waiter] of this.pending) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+        this.pending.delete(id);
+      }
+    };
+    // Prevent EPIPE on closed stdin or an undrained stderr pipe from crashing or deadlocking the plugin.
+    child.stdin.on("error", (err) => failAll(err.message));
+    child.stdout.on("error", (err) => failAll(err.message));
+    child.stderr.on("error", () => {});
+    child.stderr.resume();
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       this.buffer += chunk;
@@ -67,13 +79,6 @@ class StdioMcpConnection {
         }
       }
     });
-    const failAll = (reason: string) => {
-      for (const [id, waiter] of this.pending) {
-        clearTimeout(waiter.timer);
-        waiter.reject(new Error(reason));
-        this.pending.delete(id);
-      }
-    };
     child.on("error", (err) => failAll(err.message));
     child.on("close", (code) => {
       failAll(`MCP server exited (code ${code ?? "null"})`);
@@ -92,7 +97,21 @@ class StdioMcpConnection {
         reject(new Error(`MCP ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      child.stdin.write(line, "utf8");
+      try {
+        child.stdin.write(line, "utf8", (err) => {
+          if (!err) return;
+          const waiter = this.pending.get(id);
+          if (waiter) {
+            this.pending.delete(id);
+            clearTimeout(waiter.timer);
+            waiter.reject(err);
+          }
+        });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 

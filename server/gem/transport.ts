@@ -566,7 +566,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
     headers: formHeaders,
     body: "count=0",
     signal,
-    timeoutMs: 20_000,
+    timeoutMs: 25_000,
   });
 
   const gsidRaw = hs.headers["x-http-session-id"];
@@ -735,7 +735,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
   const fwdBody =
     `count=2&ofs=0&req0___data__=${encodeURIComponent(req0)}&req1___data__=${encodeURIComponent(req1)}`;
 
-  const idleTimeoutMs = options.idleTimeoutMs ?? 120_000;
+  const idleTimeoutMs = options.idleTimeoutMs ?? 300_000;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -744,6 +744,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
       let terminalGraceTimer: ReturnType<typeof setTimeout> | null = null;
       let completeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+      let fwdFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let fwdSent = false;
 
       const finish = (err?: Error) => {
@@ -752,6 +753,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
         if (idleTimer) clearTimeout(idleTimer);
         if (terminalGraceTimer) clearTimeout(terminalGraceTimer);
         if (completeSettleTimer) clearTimeout(completeSettleTimer);
+        if (fwdFallbackTimer) clearTimeout(fwdFallbackTimer);
         signal?.removeEventListener("abort", onAbort);
         backReq.destroy();
         if (err) reject(err);
@@ -766,7 +768,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
           headers: formHeaders,
           body: fwdBody,
           signal,
-          timeoutMs: 20_000,
+          timeoutMs: 30_000,
         })
           .then((fwdRes) => {
             if (settled) return;
@@ -882,7 +884,7 @@ export async function streamGemTurn(options: GemStreamTurnOptions): Promise<GemS
       backReq.end();
 
       // Safety fallback if backchannel delays sending HTTP response headers until first push.
-      setTimeout(() => dispatchForward(), 200);
+      fwdFallbackTimer = setTimeout(() => dispatchForward(), 200);
     });
   } finally {
     // Auto-delete the exact created conversation so ephemeral agentic turns never clutter the Gemini app.

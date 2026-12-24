@@ -91,7 +91,7 @@ export const LOCAL_TOOL_DEFINITIONS: readonly NormalizedToolDef[] = [
       properties: {
         command: { type: "string", description: "Shell command string to execute" },
         cwd: { type: "string", description: "Optional working directory" },
-        timeout_ms: { type: "number", description: "Optional timeout in ms (default 30000, max 120000)" },
+        timeout_ms: { type: "number", description: "Optional timeout in ms (default 60000, max 300000)" },
       },
       required: ["command"],
     },
@@ -198,6 +198,11 @@ async function execShell(
   signal?: AbortSignal,
 ): Promise<{ exitCode: number | null; output: string; timedOut: boolean }> {
   return new Promise((resolvePromise) => {
+    if (signal?.aborted) {
+      resolvePromise({ exitCode: null, output: "Command canceled.", timedOut: false });
+      return;
+    }
+
     const isWin = process.platform === "win32";
     const shell = isWin
       ? process.env.COMSPEC || "cmd.exe"
@@ -211,15 +216,30 @@ async function execShell(
       : shell.endsWith("/sh")
         ? ["-c", command]
         : ["-lc", command];
+    // Run POSIX shells in their own process group so timeout/abort terminates grandchild pipelines too.
     const child = spawn(shell, shellArgs, {
       cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: !isWin,
     });
 
     let combined = "";
     let timedOut = false;
     let settled = false;
+    let killing = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+    let forceSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (result: { exitCode: number | null; output: string; timedOut: boolean }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise(result);
+    };
 
     const append = (chunk: Buffer) => {
       if (combined.length >= MAX_SHELL_OUTPUT_CHARS) return;
@@ -229,19 +249,53 @@ async function execShell(
       }
     };
 
-    const killChild = () => {
+    const signalTree = (sig: NodeJS.Signals) => {
+      if (!isWin && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fall back to signaling the direct child if the process group already exited.
+        }
+      }
       try {
-        child.kill("SIGTERM");
-        setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }, 1500);
+        child.kill(sig);
       } catch {
         // Already exited.
       }
+    };
+
+    const killChild = () => {
+      if (killing || settled) return;
+      killing = true;
+      if (isWin && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.on("error", () => {});
+        } catch {
+          // Ignore taskkill spawn errors.
+        }
+      }
+      signalTree("SIGTERM");
+      killEscalationTimer = setTimeout(() => {
+        signalTree("SIGKILL");
+      }, 1500);
+      (killEscalationTimer as unknown as { unref?: () => void }).unref?.();
+
+      // Guard against orphaned grandchildren keeping inherited pipe fds open past SIGKILL.
+      forceSettleTimer = setTimeout(() => {
+        try {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } catch {
+          // Ignore stream teardown errors.
+        }
+        finish({ exitCode: null, output: combined.trimEnd(), timedOut });
+      }, 3500);
+      (forceSettleTimer as unknown as { unref?: () => void }).unref?.();
     };
 
     const timer = setTimeout(() => {
@@ -254,19 +308,13 @@ async function execShell(
 
     child.stdout.on("data", append);
     child.stderr.on("data", append);
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolvePromise({ exitCode: 1, output: err.message, timedOut });
+      finish({ exitCode: 1, output: err.message, timedOut });
     });
     child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolvePromise({ exitCode: code, output: combined.trimEnd(), timedOut });
+      finish({ exitCode: code, output: combined.trimEnd(), timedOut });
     });
   });
 }
@@ -503,8 +551,8 @@ export async function executeLocalTool(
     const cmdCwd = await resolveLocalToolPath(rawCwd, effectiveCwd);
     const timeoutMs =
       typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
-        ? Math.max(1000, Math.min(120_000, Math.floor(args.timeout_ms)))
-        : 30_000;
+        ? Math.max(1000, Math.min(300_000, Math.floor(args.timeout_ms)))
+        : 60_000;
     if (!command) {
       return {
         ok: false,

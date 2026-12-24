@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import {
   requireProviderCapabilities,
   type ProviderContent,
@@ -30,8 +31,10 @@ import {
   compileOpenAiResponsesRequest,
   GEM_MAX_PROMPT_CHARS,
 } from "../server/gem/tool-bridge";
+import { executeLocalTool } from "../server/gem/local-tools";
 import {
   createAntigravitlyProvider,
+  MAX_AGENT_TOOL_ROUNDS,
   normalizeLegacyReplayMessageText,
   serializeProviderContent,
 } from "../server/provider";
@@ -905,5 +908,364 @@ describe("Reconnect browser-login fallback, slot-shift recovery & strict account
     expect(cmd).toEqual([gemPath]);
     expect((await stat(gemPath)).isFile()).toBe(true);
     expect(await realpath(gemPath)).toBeTruthy();
+  });
+});
+
+describe("v1.0.9 icon color, long-running Gemini resilience & session recovery", () => {
+  it("assets/gemini.svg passes Paseo validation and styles muted grey in web/desktop while keeping currentColor", async () => {
+    const svgPath = join(import.meta.dirname, "..", "assets", "gemini.svg");
+    const svg = await readFile(svgPath, "utf8");
+    expect(findSvgIconProblem(svg)).toBeNull();
+    expect(svg).toContain('fill="currentColor"');
+    expect(svg).toContain("var(--colors-foreground-muted, currentColor)");
+  });
+
+  it("supports >12 continuous agentic tool rounds and transparently retries transient round errors", async () => {
+    expect(MAX_AGENT_TOOL_ROUNDS).toBeGreaterThanOrEqual(200);
+
+    const root = await makeTempDir("antigravitly-longrun-");
+    const dataRoot = join(root, "data");
+    const sessionsDir = join(dataRoot, "sessions");
+    const settingsStore = createSettingsStore(dataRoot);
+
+    let toolRoundsCompleted = 0;
+    let injectedTransientFailure = false;
+    const totalToolRounds = 15;
+
+    const accounts = createAccountManager(dataRoot, settingsStore, {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("longrun@gmail.com", slot)),
+      streamGemTurn: vi.fn(async (opts) => {
+        const nonceMatch = /<gem_tool_call_([a-f0-9]+)>/.exec(opts.prompt);
+        const nonce = nonceMatch?.[1] ?? "";
+
+        // Inject a transient mid-session network error on round 5 to verify automatic retry.
+        if (toolRoundsCompleted === 5 && !injectedTransientFailure) {
+          injectedTransientFailure = true;
+          throw new AntigravitlyError("NETWORK_ERROR", "Transient socket hang up");
+        }
+
+        if (toolRoundsCompleted < totalToolRounds) {
+          toolRoundsCompleted += 1;
+          const payload = `<gem_tool_call_${nonce}>${JSON.stringify({
+            name: "list_dir",
+            arguments: { path: root },
+          })}</gem_tool_call_${nonce}>`;
+          opts.onTextDelta?.(payload, payload);
+          return {
+            ok: true,
+            httpStatus: 200,
+            text: payload,
+            thoughts: "",
+            conversationId: `c_round_${toolRoundsCompleted}`,
+            requestId: `r_round_${toolRoundsCompleted}`,
+            responseId: `rc_round_${toolRoundsCompleted}`,
+            modelDisplay: "Neon",
+            resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+            thinkingLevel: "THINKING_LEVEL_EXTENDED",
+            elapsedSeconds: 0.05,
+            sawCodeExecution: false,
+            sawCannedError: false,
+            errors: [],
+          };
+        }
+
+        const doneText = `Finished all ${totalToolRounds} tool rounds cleanly.`;
+        opts.onTextDelta?.(doneText, doneText);
+        return {
+          ok: true,
+          httpStatus: 200,
+          text: doneText,
+          thoughts: "",
+          conversationId: "c_final",
+          requestId: "r_final",
+          responseId: "rc_final",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.05,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    });
+
+    await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "longrun@gmail.com", slot: "0", label: "LongRun" }],
+    });
+
+    const provider = createAntigravitlyProvider(accounts, settingsStore, sessionsDir, {
+      roundRetryDelaysMs: [10, 10],
+    });
+    const conn = await provider.registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.image", "session.configure", "session.persistence", "permission"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((ev) => events.push(ev));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open-long",
+      sessionId: "sess-long",
+      config: {
+        cwd: root,
+        env: {},
+        mcpServers: {},
+        mode: "full-access",
+        persist: true,
+        settings: {},
+      },
+      history: "skip",
+    });
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === "session.ready" && e.sessionId === "sess-long")).toBe(true);
+    });
+
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-long",
+      prompt: {
+        clientMessageId: "cm-long",
+        delivery: "auto",
+        input: {
+          type: "message",
+          content: [{ type: "text", text: "Run a 15-step autonomous check" }],
+        },
+      },
+    });
+
+    await vi.waitFor(
+      () => {
+        const turnEv = events.find(
+          (e) =>
+            e.type === "session.turn" &&
+            e.sessionId === "sess-long" &&
+            (e.state === "completed" || e.state === "failed"),
+        );
+        expect(turnEv).toMatchObject({ type: "session.turn", state: "completed" });
+      },
+      { timeout: 10_000 },
+    );
+
+    expect(injectedTransientFailure).toBe(true);
+    expect(toolRoundsCompleted).toBe(totalToolRounds);
+    const finalMsg = events.find(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.item.type === "assistant_message" &&
+        e.item.text.includes("Finished all 15 tool rounds cleanly."),
+    );
+    expect(finalMsg).toBeTruthy();
+
+    await conn.close();
+    await accounts.close();
+  });
+
+  it("emits a final synthesis response instead of stopping silently if maxAgentToolRounds is reached", async () => {
+    const root = await makeTempDir("antigravitly-cap-");
+    const dataRoot = join(root, "data");
+    const sessionsDir = join(dataRoot, "sessions");
+    const settingsStore = createSettingsStore(dataRoot);
+    const promptsSeen: string[] = [];
+
+    const accounts = createAccountManager(dataRoot, settingsStore, {
+      extractChromiumGoogleCookies: fakeExtractCookies(),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("cap@gmail.com", slot)),
+      streamGemTurn: vi.fn(async (opts) => {
+        promptsSeen.push(opts.prompt);
+        const nonceMatch = /<gem_tool_call_([a-f0-9]+)>/.exec(opts.prompt);
+        const text = nonceMatch
+          ? `<gem_tool_call_${nonceMatch[1]}>${JSON.stringify({ name: "list_dir", arguments: { path: root } })}</gem_tool_call_${nonceMatch[1]}>`
+          : "Summary after reaching round cap.";
+        opts.onTextDelta?.(text, text);
+        return {
+          ok: true,
+          httpStatus: 200,
+          text,
+          thoughts: "",
+          conversationId: "c_cap",
+          requestId: "r_cap",
+          responseId: "rc_cap",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.05,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    });
+
+    await accounts.connectBrowserAccounts({
+      browser: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "Default",
+      profileName: "Default",
+      selections: [{ email: "cap@gmail.com", slot: "0" }],
+    });
+
+    const provider = createAntigravitlyProvider(accounts, settingsStore, sessionsDir, {
+      maxAgentToolRounds: 2,
+      roundRetryDelaysMs: [10],
+    });
+    const conn = await provider.registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.image", "session.configure", "session.persistence", "permission"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((ev) => events.push(ev));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "req-open-cap",
+      sessionId: "sess-cap",
+      config: { cwd: root, env: {}, mcpServers: {}, mode: "full-access", persist: true, settings: {} },
+      history: "skip",
+    });
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === "session.ready" && e.sessionId === "sess-cap")).toBe(true);
+    });
+
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-cap",
+      prompt: {
+        clientMessageId: "cm-cap",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Keep looping" }] },
+      },
+    });
+
+    await vi.waitFor(() => {
+      const turnEv = events.find(
+        (e) =>
+          e.type === "session.turn" &&
+          e.sessionId === "sess-cap" &&
+          (e.state === "completed" || e.state === "failed"),
+      );
+      expect(turnEv).toMatchObject({ type: "session.turn", state: "completed" });
+    });
+
+    // 2 tool rounds + 1 no-tool synthesis round.
+    expect(promptsSeen).toHaveLength(3);
+    expect(promptsSeen[2]).toContain("Maximum tool-call rounds for this turn reached");
+    expect(
+      events.some(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.item.type === "assistant_message" &&
+          e.item.text === "Summary after reaching round cap.",
+      ),
+    ).toBe(true);
+
+    await conn.close();
+    await accounts.close();
+  });
+
+  it("run_command terminates grandchild shell pipelines promptly on timeout", async () => {
+    const root = await makeTempDir("antigravitly-shell-");
+    const started = Date.now();
+    const res = await executeLocalTool(
+      "run_command",
+      { command: "sleep 30 | cat", timeout_ms: 1000 },
+      root,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("Command timed out after 1000ms");
+    expect(elapsed).toBeLessThan(6000);
+  });
+
+  it("recovers expired sessions via cookie rotation + WIZ resync in both getUsage and streamTurn", async () => {
+    const root = await makeTempDir("antigravitly-rotate-recover-");
+    const settingsStore = createSettingsStore(root);
+    const staleCookie = "__Secure-1PSID=stale; SAPISID=stale";
+    const freshCookie = "__Secure-1PSID=fresh; SAPISID=fresh";
+
+    let usageAttempts = 0;
+    let turnAttempts = 0;
+
+    const accounts = createAccountManager(root, settingsStore, {
+      probeSignedInSlots: vi.fn(async () => [
+        { email: "curl@gmail.com", canonicalEmail: "curl@gmail.com", slot: "0" },
+      ]),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("curl@gmail.com", slot)),
+      rotateGoogleCookies: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        cookie: freshCookie,
+        changed: true,
+      })),
+      usageReader: vi.fn(async (cookie) => {
+        usageAttempts += 1;
+        if (cookie === staleCookie) {
+          throw new AntigravitlyError("SESSION_EXPIRED", "Usage request rejected (HTTP 401)");
+        }
+        return {
+          planLabel: "Google AI Ultra",
+          checkedAt: new Date().toISOString(),
+          windows: [
+            {
+              kind: "fiveHours" as const,
+              label: "5-Hour Window",
+              fractionUsed: 0.12,
+              percentUsed: 12,
+              resetsAt: null,
+            },
+          ],
+        };
+      }),
+      streamGemTurn: vi.fn(async (opts) => {
+        turnAttempts += 1;
+        if (turnAttempts === 1) {
+          throw new AntigravitlyError("SESSION_EXPIRED", "HTTP 401 on long session");
+        }
+        return {
+          ok: true,
+          httpStatus: 200,
+          text: "Recovered mid-session!",
+          thoughts: "",
+          conversationId: "c_rec",
+          requestId: "r_rec",
+          responseId: "rc_rec",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.1,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    });
+
+    const imported = await accounts.importCurlAccount({
+      rawInput: `curl 'https://gemini.google.com/app' -H 'cookie: ${staleCookie}'`,
+      slot: "0",
+      email: "curl@gmail.com",
+    });
+
+    const usage = await accounts.getUsage(imported.id, { force: true });
+    expect(usageAttempts).toBe(2);
+    expect(usage.planLabel).toBe("Google AI Ultra");
+
+    const turnRes = await accounts.streamTurn(
+      imported.id,
+      "Continue long task",
+      new AbortController().signal,
+    );
+    expect(turnAttempts).toBe(2);
+    expect(turnRes.text).toBe("Recovered mid-session!");
+
+    await accounts.close();
   });
 });

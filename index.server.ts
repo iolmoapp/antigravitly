@@ -398,24 +398,48 @@ export default function contribute(server: PluginServerContext) {
       .catch(() => {});
   });
 
-  // On boot, never download or run external CLI installers (`gem`, `agy`, `pi`).
-  // Only start the embedded loopback gateway if enabled and an already-connected account exists.
-  void settingsStore
-    .read()
-    .then(async (settings) => {
-      if (!settings.gatewayAutoStart) return;
-      let active = await accounts.getActiveAccountSessionPaths();
-      if (!active) {
-        await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
-        active = await accounts.getActiveAccountSessionPaths();
+  let wakeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function runBootAccountRecoveryAndGateway(): Promise<boolean> {
+    const { accounts: before } = await accounts.list();
+    const hasExpiredBrowser = before.some(
+      (a) => a.source.kind === "browser" && (a.health === "expired" || a.health === "error"),
+    );
+    if (hasExpiredBrowser) {
+      await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
+    }
+    const settings = await settingsStore.read();
+    if (settings.gatewayAutoStart) {
+      const active = await accounts.getActiveAccountSessionPaths();
+      if (active) {
+        const status = await gateway.getStatus().catch(() => null);
+        if (!status?.running) {
+          await gateway.start();
+          await harnesses.resyncEnabledIfAuto();
+        }
       }
-      if (!active) return;
-      await gateway.start();
-      await harnesses.resyncEnabledIfAuto();
+    }
+    const { accounts: after } = await accounts.list();
+    return after.some(
+      (a) => a.source.kind === "browser" && (a.health === "expired" || a.health === "error"),
+    );
+  }
+
+  // On boot, never download or run external CLI installers (`gem`, `agy`, `pi`).
+  // Recover expired browser-linked accounts and start the loopback gateway if enabled; if expired
+  // accounts remain (e.g. wake-from-sleep before Wi-Fi is ready), retry once after 15s.
+  void runBootAccountRecoveryAndGateway()
+    .then((stillExpired) => {
+      if (!stillExpired) return;
+      wakeRetryTimer = setTimeout(() => {
+        wakeRetryTimer = null;
+        void runBootAccountRecoveryAndGateway().catch(() => {});
+      }, 15_000);
+      (wakeRetryTimer as unknown as { unref?: () => void }).unref?.();
     })
     .catch((err: unknown) => {
       console.error(
-        "[antigravitly] Auto-start gateway skipped:",
+        "[antigravitly] Boot recovery / gateway auto-start skipped:",
         err instanceof Error ? err.message : String(err),
       );
     });
@@ -731,6 +755,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(testHarnessEndpointRpc, ({ id }) => harnesses.testEndpoint(id));
 
   return async () => {
+    if (wakeRetryTimer) {
+      clearTimeout(wakeRetryTimer);
+      wakeRetryTimer = null;
+    }
     removeOpenHook();
     removeTurnBeforeHook();
     removeTurnAfterHook();

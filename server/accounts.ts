@@ -303,7 +303,7 @@ export function createAccountManager(
   const changeListeners = new Set<() => void>();
   let closing = false;
   const AUTO_RECOVER_COOLDOWN_MS = 30_000;
-  const COOKIE_KEEPALIVE_INTERVAL_MS = 12 * 60 * 1000;
+  const COOKIE_KEEPALIVE_INTERVAL_MS = 8 * 60 * 1000;
 
   function notifyChange() {
     for (const listener of changeListeners) {
@@ -711,16 +711,73 @@ export function createAccountManager(
   }
 
   /**
+   * Rotates Google session cookies and re-syncs WIZ tokens in-place for any account
+   * (browser-linked or cURL-imported) without needing to re-read browser SQLite.
+   */
+  async function tryRotateAndResyncSession(record: SavedAccount): Promise<boolean> {
+    if (closing || !record.sessionDir || record.health === "disconnected") return false;
+    const sessionPath = join(accountsRoot, record.id, record.sessionDir);
+    let cookie = "";
+    try {
+      cookie = (await readFile(join(sessionPath, "cookie.txt"), "utf8")).trim();
+    } catch {
+      return false;
+    }
+    if (!cookie) return false;
+
+    try {
+      const rotated = await deps.rotateGoogleCookies(cookie, lifetime.signal);
+      if (!rotated.ok) return false;
+      const nextCookie = rotated.changed ? rotated.cookie : cookie;
+      const state = await deps.syncGeminiSessionState({
+        cookie: nextCookie,
+        slot: record.source.slot,
+        ...(record.source.kind === "browser"
+          ? {
+              cookieSource: {
+                mode: "chrome",
+                browser: resolveGemBrowserArg(record.source.browser) ?? record.source.browser,
+                profile_id: record.source.profileDir,
+                authuser: record.source.slot,
+                refreshed_at: new Date().toISOString(),
+              },
+            }
+          : {}),
+        signal: lifetime.signal,
+      });
+      await persistSyncedSession(sessionPath, nextCookie, state);
+      const hydratedModels = hydrateModelsFromSessionState(state);
+      await writeAccountRecord({
+        ...record,
+        health: "connected",
+        availableModels: hydratedModels,
+        defaultModelId: pickDefaultModelId(hydratedModels, record.defaultModelId),
+        lastSyncedAt: new Date().toISOString(),
+        lastError: null,
+      });
+      usageCache.delete(record.id);
+      notifyChange();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Silently re-extracts fresh cookies from the bound local browser profile (~30ms SQLite WAL
    * read + ~400ms WIZ sync) for an expired browser-linked account.
    */
-  async function autoRecoverBrowserAccount(id: string): Promise<boolean> {
-    if (closing || busyAccounts.has(id)) return false;
+  async function autoRecoverBrowserAccount(
+    id: string,
+    options: { bypassCooldown?: boolean } = {},
+  ): Promise<boolean> {
+    if (closing) return false;
     const existing = autoRecoverInFlight.get(id);
     if (existing) return existing;
+    if (busyAccounts.has(id)) return false;
 
     const lastAt = autoRecoverLastAttempt.get(id) ?? 0;
-    if (Date.now() - lastAt < AUTO_RECOVER_COOLDOWN_MS) return false;
+    if (!options.bypassCooldown && Date.now() - lastAt < AUTO_RECOVER_COOLDOWN_MS) return false;
     autoRecoverLastAttempt.set(id, Date.now());
 
     const job = (async () => {
@@ -1549,7 +1606,11 @@ export function createAccountManager(
           return usage;
         } catch (error) {
           if (error instanceof AntigravitlyError && error.code === "SESSION_EXPIRED") {
-            if (record.source.kind === "browser" && (await autoRecoverBrowserAccount(id))) {
+            const recovered =
+              (await tryRotateAndResyncSession(record)) ||
+              (record.source.kind === "browser" &&
+                (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
+            if (recovered) {
               const refreshed = await readAccountRecord(id);
               if (refreshed.sessionDir) {
                 const freshCookie = (
@@ -1592,6 +1653,10 @@ export function createAccountManager(
       _retriedAfterRecover = false,
     ): Promise<StreamTurnResult> {
       validatePromptText(prompt);
+      const inFlightRecovery = autoRecoverInFlight.get(id);
+      if (inFlightRecovery) {
+        await inFlightRecovery.catch(() => false);
+      }
       if (closing || busyAccounts.has(id)) {
         throw new AntigravitlyError(
           "ACCOUNT_BUSY",
@@ -1614,10 +1679,13 @@ export function createAccountManager(
         if (
           (!record.sessionDir || record.health !== "connected") &&
           !_retriedAfterRecover &&
-          record.source.kind === "browser" &&
           record.health !== "disconnected"
         ) {
-          if (await autoRecoverBrowserAccount(id)) {
+          const preRecovered =
+            (await tryRotateAndResyncSession(record)) ||
+            (record.source.kind === "browser" &&
+              (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
+          if (preRecovered) {
             record = await readAccountRecord(id);
           }
         }
@@ -1689,22 +1757,27 @@ export function createAccountManager(
           if (
             err instanceof AntigravitlyError &&
             err.code === "SESSION_EXPIRED" &&
-            !_retriedAfterRecover &&
-            record.source.kind === "browser" &&
-            (await autoRecoverBrowserAccount(id))
+            !_retriedAfterRecover
           ) {
-            shouldRetryAfterRecover = true;
-            return undefined as unknown as StreamTurnResult;
+            const recovered =
+              (await tryRotateAndResyncSession(record)) ||
+              (record.source.kind === "browser" &&
+                (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
+            if (recovered) {
+              shouldRetryAfterRecover = true;
+            }
           }
-          if (err instanceof AntigravitlyError && err.code === "SESSION_EXPIRED") {
-            await writeAccountRecord({
-              ...record,
-              health: "expired",
-              lastError: { code: err.code, message: err.message },
-            }).catch(() => {});
-            notifyChange();
+          if (!shouldRetryAfterRecover) {
+            if (err instanceof AntigravitlyError && err.code === "SESSION_EXPIRED") {
+              await writeAccountRecord({
+                ...record,
+                health: "expired",
+                lastError: { code: err.code, message: err.message },
+              }).catch(() => {});
+              notifyChange();
+            }
+            throw err;
           }
-          throw err;
         }
       } finally {
         parentSignal.removeEventListener("abort", onParentAbort);

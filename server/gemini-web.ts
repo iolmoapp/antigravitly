@@ -153,6 +153,18 @@ export function nodeHttpsFetch(
           stream = res.pipe(createInflate());
         }
 
+        let settled = false;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        // Attach error handler to res as well; pipe() does not propagate source errors to zlib streams.
+        if (stream !== res) {
+          res.on("error", fail);
+        }
+
         const chunks: Buffer[] = [];
         let totalBytes = 0;
 
@@ -164,6 +176,8 @@ export function nodeHttpsFetch(
         });
 
         stream.on("end", () => {
+          if (settled) return;
+          settled = true;
           cleanup();
           const bodyText = Buffer.concat(chunks).toString("utf8");
           resolve({
@@ -173,10 +187,7 @@ export function nodeHttpsFetch(
           });
         });
 
-        stream.on("error", (err) => {
-          cleanup();
-          reject(err);
-        });
+        stream.on("error", fail);
       },
     );
 
