@@ -20,8 +20,10 @@ import {
   applyOpenCodeModelNamingToJsonc,
   applyPiModelNamingToJson,
   buildOpenCodeModelNamingPluginSource,
+  buildPiModelOrderExtensionSource,
   formatCodexCatalogEntryName,
   isExemptExactModelName,
+  pinExemptCodexCatalogModels,
   type PiModelsStore,
 } from "./model-naming";
 import {
@@ -297,7 +299,8 @@ export function buildCodexModelCatalogJson(params: {
     };
   });
 
-  return JSON.stringify({ models: [...preservedBundled, ...customEntries] }, null, 2) + "\n";
+  const orderedModels = pinExemptCodexCatalogModels([...preservedBundled, ...customEntries]);
+  return JSON.stringify({ models: orderedModels }, null, 2) + "\n";
 }
 
 export function buildCodexManagedBlock(params: {
@@ -752,6 +755,17 @@ async function readPiModelsStoreSafe(storePath: string): Promise<PiModelsStore> 
   }
 }
 
+async function ensurePiModelOrderExtension(piDir: string, platform: NodeJS.Platform): Promise<boolean> {
+  const extensionsDir = joinForPlatform(platform, piDir, "extensions");
+  const managedExtPath = joinForPlatform(platform, extensionsDir, "antigravitly-model-order.js");
+  const desired = buildPiModelOrderExtensionSource();
+  const existing = await readFile(managedExtPath, "utf8").catch(() => "");
+  if (existing === desired) return false;
+  await ensurePrivateDir(extensionsDir);
+  await writePrivateFileAtomic(managedExtPath, desired);
+  return true;
+}
+
 async function ensureOpenCodeModelNamingPlugin(configDir: string, platform: NodeJS.Platform): Promise<boolean> {
   const pluginsDir = joinForPlatform(platform, configDir, "plugins");
   // Respect an existing user-maintained OpenCode model-picker plugin if present.
@@ -815,7 +829,9 @@ async function normalizeCodexModelCatalogOnDisk(
   const formattedBundled = (bundled.length > 0 ? bundled : existingModels).map((entry) =>
     formatCodexCatalogEntryName(entry, "openai"),
   );
-  const finalModels = bundled.length > 0 ? [...formattedBundled, ...preservedCustom] : formattedBundled;
+  const rawFinalModels =
+    bundled.length > 0 ? [...formattedBundled, ...preservedCustom] : formattedBundled;
+  const finalModels = pinExemptCodexCatalogModels(rawFinalModels);
   if (finalModels.length === 0) {
     return { changed: false, formattedCount: 0 };
   }
@@ -869,12 +885,16 @@ async function normalizePiModelsOnDisk(
   }
 
   const normalized = applyPiModelNamingToJson(existingRaw, modelsStore);
+  let changed = normalized.changed;
   if (normalized.changed) {
     await ensurePrivateDir(paths.dir);
     await ensureFirstTimeBackup(paths.configPath);
     await writePrivateFileAtomic(paths.configPath, normalized.content);
   }
-  return { changed: normalized.changed, formattedCount: normalized.formattedCount };
+  if (await ensurePiModelOrderExtension(paths.dir, ctx.platform)) {
+    changed = true;
+  }
+  return { changed, formattedCount: normalized.formattedCount };
 }
 
 async function normalizeOpenCodeModelsOnDisk(
@@ -1319,6 +1339,7 @@ function createPiAdapter(): HarnessAdapter {
       const modelsStore = await readPiModelsStoreSafe(paths.modelsStorePath);
       const next = applyPiModelNamingToJson(merged, modelsStore).content;
       await writePrivateFileAtomic(paths.configPath, next);
+      await ensurePiModelOrderExtension(paths.dir, ctx.platform).catch(() => {});
 
       // Migrate legacy Antigravitly defaultProvider in settings.json so Pi keeps resolving the default.
       const existingSettings = await readFile(paths.settingsPath, "utf8").catch(() => "");

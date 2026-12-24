@@ -36,8 +36,11 @@ import { buildCodexModelCatalogJson } from "../server/harnesses";
 import {
   applyOpenCodeModelNamingToJsonc,
   applyPiModelNamingToJson,
+  buildOpenCodeModelNamingPluginSource,
+  buildPiModelOrderExtensionSource,
   EXEMPT_EXACT_MODEL_NAMES,
   formatProviderModelName,
+  pinExemptCodexCatalogModels,
 } from "../server/model-naming";
 import {
   createAntigravitlyProvider,
@@ -919,13 +922,12 @@ describe("Reconnect browser-login fallback, slot-shift recovery & strict account
 });
 
 describe("v1.0.9 icon color, long-running Gemini resilience & session recovery", () => {
-  it("assets/gemini.svg passes Paseo validation and uses direct theme muted fill without black currentColor trap", async () => {
+  it("assets/gemini.svg passes Paseo validation and uses clean currentColor fill matching Paseo builtin provider icons", async () => {
     const svgPath = join(import.meta.dirname, "..", "assets", "gemini.svg");
     const svg = await readFile(svgPath, "utf8");
     expect(findSvgIconProblem(svg)).toBeNull();
-    expect(svg).toContain('fill="var(--colors-foreground-muted, #a1a1aa)"');
-    expect(svg).toContain('fill="#8e8e93"');
-    expect(svg).not.toContain('fill="currentColor"');
+    expect(svg).toContain('fill="currentColor"');
+    expect(svg).not.toContain("<style");
   });
 
   it("supports >12 continuous agentic tool rounds and transparently retries transient round errors", async () => {
@@ -1415,24 +1417,156 @@ describe('v1.0.10 "Provider · Model" naming across Pi, Codex, and OpenCode', ()
     expect(second.formattedCount).toBe(0);
   });
 
-  it("formats Codex bundled models as OpenAI · Model while keeping exempt names and Gemini models intact", () => {
+  it("formats Codex bundled models as OpenAI · Model and pins exempt models to the top with lowest priorities", () => {
     const raw = buildCodexModelCatalogJson({
       bundledModels: [
         { slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list", priority: 1 },
         { slug: "gpt-6.1-terra", display_name: "GPT-6.1 Terra", visibility: "list", priority: 2 },
-        { slug: "pinned-pro", display_name: "Pro", visibility: "list", priority: 3 },
+        { slug: "pinned-ultra", display_name: "Ultra", visibility: "list", priority: 4 },
+        { slug: "pinned-pro", display_name: "Pro", visibility: "list", priority: 5 },
+        { slug: "pinned-atom", display_name: "Atom", visibility: "list", priority: 6 },
       ],
       models: [{ id: "gemini-neon", label: "Gemini · Neon", reasoning: true }],
     });
     const parsed = JSON.parse(raw) as {
-      models: Array<{ slug: string; display_name: string }>;
+      models: Array<{ slug: string; display_name: string; priority: number }>;
     };
-    expect(parsed.models.map((m) => [m.slug, m.display_name])).toEqual([
-      ["gpt-6.3-astra", "OpenAI · GPT-6.3-Astra"],
-      ["gpt-6.1-terra", "OpenAI · GPT-6.1 Terra"],
-      ["pinned-pro", "Pro"],
-      ["gemini-neon", "Gemini · Neon"],
+    expect(parsed.models.map((m) => [m.slug, m.display_name, m.priority])).toEqual([
+      ["pinned-atom", "Atom", 1],
+      ["pinned-pro", "Pro", 2],
+      ["pinned-ultra", "Ultra", 3],
+      ["gpt-6.3-astra", "OpenAI · GPT-6.3-Astra", 4],
+      ["gpt-6.1-terra", "OpenAI · GPT-6.1 Terra", 5],
+      ["gemini-neon", "Gemini · Neon", 18],
     ]);
+
+    // When no exempt models exist, pinExemptCodexCatalogModels leaves list untouched.
+    const untouched = pinExemptCodexCatalogModels([
+      { slug: "a", display_name: "OpenAI · A", priority: 1 },
+      { slug: "b", display_name: "Gemini · Neon", priority: 2 },
+    ]);
+    expect(untouched.map((m) => m.slug)).toEqual(["a", "b"]);
+  });
+
+  it("pins exempt models and providers to the top of Pi models.json and Pi runtime extension", async () => {
+    const unordered = JSON.stringify({
+      providers: {
+        Gemini: {
+          name: "Gemini",
+          models: [{ id: "gemini-neon", name: "Gemini · Neon" }],
+        },
+        FreeLLMAPI: {
+          name: "FreeLLMAPI",
+          models: [
+            { id: "other", name: "Other Model" },
+            { id: "fusion", name: "Ultra" },
+            { id: "auto:flash", name: "Flash" },
+          ],
+        },
+        Unsloth: {
+          name: "Unsloth",
+          models: [
+            { id: "custom-1", name: "Custom 1" },
+            { id: "edge", name: "Edge" },
+            { id: "atom", name: "Atom" },
+          ],
+        },
+      },
+    });
+    const res = applyPiModelNamingToJson(unordered);
+    const doc = JSON.parse(res.content) as {
+      providers: Record<string, { models: Array<{ name: string }> }>;
+    };
+    expect(Object.keys(doc.providers)).toEqual(["Unsloth", "FreeLLMAPI", "Gemini"]);
+    expect(doc.providers.Unsloth.models.map((m) => m.name)).toEqual([
+      "Atom",
+      "Edge",
+      "Unsloth · Custom 1",
+    ]);
+    expect(doc.providers.FreeLLMAPI.models.map((m) => m.name)).toEqual([
+      "Flash",
+      "Ultra",
+      "FreeLLMAPI · Other Model",
+    ]);
+
+    // Verify generated Pi extension actually hoists Atom..Ultra ahead of built-in providers.
+    const tmp = await makeTempDir("antigravitly-pi-ext-");
+    const extPath = join(tmp, "antigravitly-model-order.mjs");
+    await writeFile(extPath, buildPiModelOrderExtensionSource(), "utf8");
+    const mod = (await import(extPath)) as {
+      default: (pi: { on: (event: string, fn: (ev: unknown, ctx: unknown) => void) => void }) => void;
+    };
+    const handlers = new Map<string, (ev: unknown, ctx: unknown) => void>();
+    mod.default({ on: (ev, fn) => handlers.set(ev, fn) });
+    const fakeRuntime = {
+      getAvailableSnapshot: () => [
+        { provider: "github-copilot", id: "c1", name: "Copilot · Claude" },
+        { provider: "FreeLLMAPI", id: "fusion", name: "Ultra" },
+        { provider: "Unsloth", id: "bolt", name: "Bolt" },
+        { provider: "radius", id: "r1", name: "Radius · DeepSeek" },
+        { provider: "Unsloth", id: "atom", name: "Atom" },
+      ],
+      getModels: () => [
+        { provider: "github-copilot", id: "c1", name: "Copilot · Claude" },
+        { provider: "Unsloth", id: "atom", name: "Atom" },
+      ],
+    };
+    handlers.get("session_start")?.({}, { modelRegistry: { runtime: fakeRuntime } });
+    expect(fakeRuntime.getAvailableSnapshot().map((m) => m.name)).toEqual([
+      "Atom",
+      "Bolt",
+      "Ultra",
+      "Copilot · Claude",
+      "Radius · DeepSeek",
+    ]);
+    expect(fakeRuntime.getModels().map((m) => m.name)).toEqual(["Atom", "Copilot · Claude"]);
+  });
+
+  it("generated OpenCode fallback plugin pins Atom..Ultra via released timestamp and formats all others", async () => {
+    const tmp = await makeTempDir("antigravitly-oc-ext-");
+    const pluginPath = join(tmp, "antigravitly-model-naming.mjs");
+    await writeFile(pluginPath, buildOpenCodeModelNamingPluginSource(), "utf8");
+    const mod = (await import(pluginPath)) as {
+      default: {
+        setup: (ctx: {
+          model: {
+            transform: (fn: (editor: unknown) => void) => Promise<{ dispose: () => Promise<void> }>;
+          };
+        }) => Promise<() => Promise<void>>;
+      };
+    };
+    let transformFn: ((editor: unknown) => void) | null = null;
+    await mod.default.setup({
+      model: {
+        async transform(fn) {
+          transformFn = fn;
+          return { async dispose() {} };
+        },
+      },
+    });
+    expect(transformFn).toBeTypeOf("function");
+
+    const catalog = [
+      { providerID: "openai", id: "gpt-6", name: "GPT-6", time: { released: 100 } },
+      { providerID: "FreeLLMAPI", id: "fusion", name: "Ultra", time: { released: 50 } },
+      { providerID: "Unsloth", id: "atom", name: "Atom", time: { released: 10 } },
+    ];
+    transformFn!({
+      provider: {
+        list: () => [
+          { provider: { id: "openai", name: "OpenAI" } },
+          { provider: { id: "FreeLLMAPI", name: "FreeLLMAPI" } },
+          { provider: { id: "Unsloth", name: "Unsloth" } },
+        ],
+      },
+      list: () => catalog,
+      update: (pid: string, mid: string, fn: (target: (typeof catalog)[number]) => void) => {
+        const found = catalog.find((m) => m.providerID === pid && m.id === mid);
+        if (found) fn(found);
+      },
+    });
+    const sorted = [...catalog].sort((a, b) => (b.time?.released ?? 0) - (a.time?.released ?? 0));
+    expect(sorted.map((m) => m.name)).toEqual(["Atom", "Ultra", "OpenAI · GPT-6"]);
   });
 
   it("formats OpenCode custom providers while preserving comments and exempt names", () => {

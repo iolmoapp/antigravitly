@@ -6,9 +6,10 @@ import { parseJsonc, setJsoncPath } from "./jsonc";
 export const MODEL_NAME_SEPARATOR = " · ";
 
 /**
- * Exact model names that must remain untouched without a "Provider · " prefix.
+ * Exact model names (in pinned display order) that must remain untouched without a
+ * `"Provider · "` prefix and be placed at the top of harness model lists when present.
  */
-export const EXEMPT_EXACT_MODEL_NAMES: ReadonlySet<string> = new Set([
+export const EXEMPT_EXACT_MODEL_LIST = [
   "Atom",
   "Bolt",
   "Core",
@@ -19,7 +20,18 @@ export const EXEMPT_EXACT_MODEL_NAMES: ReadonlySet<string> = new Set([
   "Next",
   "Pro",
   "Ultra",
-]);
+] as const;
+
+export const EXEMPT_EXACT_MODEL_NAMES: ReadonlySet<string> = new Set(EXEMPT_EXACT_MODEL_LIST);
+
+const EXEMPT_EXACT_MODEL_RANK: ReadonlyMap<string, number> = new Map(
+  EXEMPT_EXACT_MODEL_LIST.map((name, idx) => [name, idx]),
+);
+
+export function getExemptExactModelRank(name: string | null | undefined): number {
+  if (typeof name !== "string") return -1;
+  return EXEMPT_EXACT_MODEL_RANK.get(name.trim()) ?? -1;
+}
 
 const KNOWN_PROVIDER_LABELS: Readonly<Record<string, string>> = {
   unsloth: "Unsloth",
@@ -267,7 +279,7 @@ export function applyPiModelNamingToJson(
 
   let formattedCount = 0;
 
-  // 1. Format all custom models already declared in models.json.
+  // 1. Format all custom models already declared in models.json and pin exempt models first.
   for (const [providerKey, rawProv] of Object.entries(providers)) {
     if (!rawProv || typeof rawProv !== "object" || Array.isArray(rawProv)) continue;
     const prov = rawProv as Record<string, unknown>;
@@ -284,6 +296,26 @@ export function applyPiModelNamingToJson(
           model.name = nextName;
           formattedCount++;
         }
+      }
+
+      // Hoist exact exempt models to the top of this provider's models[] in Atom..Ultra order.
+      const pinned: Array<{ rank: number; idx: number; item: unknown }> = [];
+      const rest: unknown[] = [];
+      prov.models.forEach((rawModel, idx) => {
+        const name =
+          rawModel && typeof rawModel === "object" && !Array.isArray(rawModel)
+            ? (rawModel as Record<string, unknown>).name
+            : undefined;
+        const rank = getExemptExactModelRank(typeof name === "string" ? name : undefined);
+        if (rank >= 0) {
+          pinned.push({ rank, idx, item: rawModel });
+        } else {
+          rest.push(rawModel);
+        }
+      });
+      if (pinned.length > 0) {
+        pinned.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+        prov.models = [...pinned.map((p) => p.item), ...rest];
       }
     }
   }
@@ -341,12 +373,134 @@ export function applyPiModelNamingToJson(
     }
   }
 
+  // 3. Reorder providers in models.json so providers containing exact exempt models come first
+  // (ordered by their lowest Atom..Ultra rank), keeping all other providers in existing order.
+  const providerEntries = Object.entries(providers);
+  const pinnedProviders: Array<{ rank: number; idx: number; key: string; val: unknown }> = [];
+  const otherProviders: Array<[string, unknown]> = [];
+  providerEntries.forEach(([key, val], idx) => {
+    let bestRank = Number.POSITIVE_INFINITY;
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const models = (val as Record<string, unknown>).models;
+      if (Array.isArray(models)) {
+        for (const m of models) {
+          if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+          const rank = getExemptExactModelRank(
+            typeof (m as Record<string, unknown>).name === "string"
+              ? ((m as Record<string, unknown>).name as string)
+              : undefined,
+          );
+          if (rank >= 0 && rank < bestRank) bestRank = rank;
+        }
+      }
+    }
+    if (Number.isFinite(bestRank)) {
+      pinnedProviders.push({ rank: bestRank, idx, key, val });
+    } else {
+      otherProviders.push([key, val]);
+    }
+  });
+  if (pinnedProviders.length > 0) {
+    pinnedProviders.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+    doc.providers = Object.fromEntries([
+      ...pinnedProviders.map((p) => [p.key, p.val] as [string, unknown]),
+      ...otherProviders,
+    ]);
+  }
+
   const nextContent = JSON.stringify(doc, null, 2) + "\n";
   return {
     content: nextContent,
     changed: nextContent !== existingModelsJsonRaw,
     formattedCount,
   };
+}
+
+/**
+ * Generates a managed Pi extension (`~/.pi/agent/extensions/antigravitly-model-order.js`)
+ * that stably hoists any exact exempt models (`Atom..Ultra`) to the top of Pi's available
+ * model list ahead of built-in providers (survives `pi update` cleanly).
+ */
+export function buildPiModelOrderExtensionSource(): string {
+  const orderedExempt = JSON.stringify(EXEMPT_EXACT_MODEL_LIST);
+  return `// Managed by Antigravitly: pins exact exempt models (Atom..Ultra) to the top of Pi's model list.
+const PINNED_RANK = new Map(${orderedExempt}.map((name, idx) => [name, idx]));
+
+function hoistPinnedModels(models) {
+  if (!Array.isArray(models) || models.length <= 1) return models;
+  const pinned = [];
+  const rest = [];
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i];
+    const name = typeof m?.name === "string" ? m.name.trim() : "";
+    const rank = PINNED_RANK.get(name);
+    if (rank !== undefined) {
+      pinned.push({ rank, idx: i, model: m });
+    } else {
+      rest.push(m);
+    }
+  }
+  if (pinned.length === 0) return models;
+  pinned.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+  return [...pinned.map((entry) => entry.model), ...rest];
+}
+
+function wrapModelRuntime(runtime) {
+  if (!runtime || runtime.__antigravitlyPinnedOrderWrapped) return;
+  if (typeof runtime.getAvailableSnapshot === "function") {
+    const origSnapshot = runtime.getAvailableSnapshot.bind(runtime);
+    runtime.getAvailableSnapshot = () => hoistPinnedModels(origSnapshot());
+  }
+  if (typeof runtime.getModels === "function") {
+    const origGetModels = runtime.getModels.bind(runtime);
+    runtime.getModels = () => hoistPinnedModels(origGetModels());
+  }
+  runtime.__antigravitlyPinnedOrderWrapped = true;
+}
+
+export default function antigravitlyModelOrder(pi) {
+  pi.on("session_start", (_event, ctx) => {
+    wrapModelRuntime(ctx?.modelRegistry?.runtime);
+  });
+}
+`;
+}
+
+/**
+ * Pins any Codex catalog entries whose exact `display_name` is in the 10 exempt names
+ * (`Atom..Ultra`) to the very top of `models[]` with top ascending `priority` values,
+ * shifting subsequent listed models cleanly behind them.
+ */
+export function pinExemptCodexCatalogModels(
+  models: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  if (models.length <= 1) return [...models];
+  const pinned: Array<{ rank: number; idx: number; entry: Record<string, unknown> }> = [];
+  const rest: Record<string, unknown>[] = [];
+  models.forEach((entry, idx) => {
+    const dn = typeof entry.display_name === "string" ? entry.display_name.trim() : "";
+    const rank = getExemptExactModelRank(dn);
+    if (rank >= 0) {
+      pinned.push({ rank, idx, entry });
+    } else {
+      rest.push(entry);
+    }
+  });
+  if (pinned.length === 0) return [...models];
+  pinned.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+
+  const shift = pinned.length;
+  const topEntries = pinned.map((item, idx) => ({
+    ...item.entry,
+    priority: idx + 1,
+  }));
+  const restEntries = rest.map((entry) => {
+    const p =
+      typeof entry.priority === "number" && Number.isFinite(entry.priority) ? entry.priority : null;
+    if (p === null) return entry;
+    return { ...entry, priority: p + shift };
+  });
+  return [...topEntries, ...restEntries];
 }
 
 /**
@@ -426,16 +580,17 @@ export function applyOpenCodeModelNamingToJsonc(
 
 /**
  * Generates a lightweight, self-contained OpenCode plugin that applies `"Provider · Model"`
- * naming to built-in OpenCode providers at runtime (installed only when the user does not
- * already maintain a custom `model-picker.js` plugin).
+ * naming and pins exact exempt models (`Atom..Ultra`) to the top of OpenCode's model picker
+ * (installed only when the user does not already maintain a custom `model-picker.js` plugin).
  */
 export function buildOpenCodeModelNamingPluginSource(): string {
-  const exemptList = JSON.stringify([...EXEMPT_EXACT_MODEL_NAMES]);
+  const exemptList = JSON.stringify(EXEMPT_EXACT_MODEL_LIST);
   const providerMap = JSON.stringify(KNOWN_PROVIDER_LABELS, null, 2);
-  return `// Managed by Antigravitly: applies "Provider · Model" naming to OpenCode models.
+  return `// Managed by Antigravitly: pins exact exempt models (Atom..Ultra) first and applies "Provider · Model" naming.
 const SEP = " \\u00B7 ";
-const EXEMPT = new Set(${exemptList});
+const EXEMPT_RANK = new Map(${exemptList}.map((name, idx) => [name, idx]));
 const PROVIDER_LABELS = ${providerMap};
+const PINNED_RELEASED_BASE = 200_000_000_000_000;
 
 function humanizeProvider(key) {
   return String(key || "")
@@ -479,7 +634,15 @@ function applyNaming(editor) {
   }
   for (const m of editor.list()) {
     const raw = String(m.name ?? m.id).trim();
-    if (!raw || EXEMPT.has(raw)) continue;
+    if (!raw) continue;
+    const pinnedRank = EXEMPT_RANK.get(raw);
+    if (pinnedRank !== undefined) {
+      const released = PINNED_RELEASED_BASE - pinnedRank;
+      editor.update(m.providerID, m.id, (target) => {
+        target.time = { ...target.time, released };
+      });
+      continue;
+    }
     const pLabel = resolveProviderLabel(m.providerID, providerMap.get(m.providerID));
     const afterSep = stripLeading(raw, pLabel, true);
     if (afterSep === raw && raw.includes(SEP)) continue;

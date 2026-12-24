@@ -607,7 +607,7 @@ export function createAntigravitlyProvider(
       const models = await listCatalogModels();
       return JSON.stringify({
         label: "Gemini",
-        icon: "assets/gemini.svg#muted-v3",
+        icon: "assets/gemini.svg#v4",
         models: models.map(({ id, label }) => [id, label]),
         modes: ANTIGRAVITLY_MODES.map(({ id, label }) => [id, label]),
         thinking: THINKING_OPTIONS.map(({ id, label }) => [id, label]),
