@@ -17,6 +17,14 @@ import { AntigravitlyError } from "./errors";
 import type { GatewayManager } from "./gateway";
 import { parseJsonc, removeJsoncPath, setJsoncPath } from "./jsonc";
 import {
+  applyOpenCodeModelNamingToJsonc,
+  applyPiModelNamingToJson,
+  buildOpenCodeModelNamingPluginSource,
+  formatCodexCatalogEntryName,
+  isExemptExactModelName,
+  type PiModelsStore,
+} from "./model-naming";
+import {
   ensurePrivateDir,
   type SettingsStore,
   writePrivateFileAtomic,
@@ -68,6 +76,7 @@ export function resolvePiPaths(envOpts: PathResolveEnv): {
   dir: string;
   configPath: string;
   settingsPath: string;
+  modelsStorePath: string;
 } {
   const { platform, homeDir, env } = envOpts;
   const customDir = env.PI_CODING_AGENT_DIR?.trim();
@@ -76,6 +85,7 @@ export function resolvePiPaths(envOpts: PathResolveEnv): {
     dir,
     configPath: joinForPlatform(platform, dir, "models.json"),
     settingsPath: joinForPlatform(platform, dir, "settings.json"),
+    modelsStorePath: joinForPlatform(platform, dir, "models-store.json"),
   };
 }
 
@@ -252,9 +262,9 @@ export function buildCodexModelCatalogJson(params: {
     params.models && params.models.length > 0 ? params.models : buildFallbackGatewayModels();
   const bundled = Array.isArray(params.bundledModels) ? params.bundledModels : [];
   const customSlugs = new Set(modelList.map((m) => m.id));
-  const preservedBundled = bundled.filter(
-    (entry) => typeof entry?.slug !== "string" || !customSlugs.has(entry.slug),
-  );
+  const preservedBundled = bundled
+    .filter((entry) => typeof entry?.slug !== "string" || !customSlugs.has(entry.slug))
+    .map((entry) => formatCodexCatalogEntryName(entry, "openai"));
 
   // Place Antigravitly models after Codex's listed bundled models so OpenAI's default stays
   // unchanged unless the user explicitly selects Set as Default.
@@ -731,6 +741,178 @@ function modelListsDiffer(synced: readonly string[], expected: readonly GatewayM
   return expectedIds.some((id, idx) => synced[idx] !== id);
 }
 
+async function readPiModelsStoreSafe(storePath: string): Promise<PiModelsStore> {
+  try {
+    const raw = await readFile(storePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as PiModelsStore;
+  } catch {
+    return {};
+  }
+}
+
+async function ensureOpenCodeModelNamingPlugin(configDir: string, platform: NodeJS.Platform): Promise<boolean> {
+  const pluginsDir = joinForPlatform(platform, configDir, "plugins");
+  // Respect an existing user-maintained OpenCode model-picker plugin if present.
+  const customPickerJs = joinForPlatform(platform, pluginsDir, "model-picker.js");
+  const customPickerTs = joinForPlatform(platform, pluginsDir, "model-picker.ts");
+  if ((await fileExists(customPickerJs)) || (await fileExists(customPickerTs))) {
+    return false;
+  }
+  const managedPluginPath = joinForPlatform(platform, pluginsDir, "antigravitly-model-naming.js");
+  const desired = buildOpenCodeModelNamingPluginSource();
+  const existing = await readFile(managedPluginPath, "utf8").catch(() => "");
+  if (existing === desired) return false;
+  await ensurePrivateDir(pluginsDir);
+  await writePrivateFileAtomic(managedPluginPath, desired);
+  return true;
+}
+
+async function normalizeCodexModelCatalogOnDisk(
+  ctx: PathResolveEnv,
+): Promise<{ changed: boolean; formattedCount: number }> {
+  const paths = resolveCodexPaths(ctx);
+  const [hasBin, hasCfg, hasCatalog] = await Promise.all([
+    isBinaryOnHost("codex", ctx),
+    fileExists(paths.configPath),
+    fileExists(paths.catalogPath),
+  ]);
+  if (!hasBin && !hasCfg && !hasCatalog) {
+    return { changed: false, formattedCount: 0 };
+  }
+
+  const bundled = await readCodexBundledModels(ctx);
+  const existingCatalogRaw = hasCatalog ? await readFile(paths.catalogPath, "utf8").catch(() => "") : "";
+  let existingModels: Record<string, unknown>[] = [];
+  if (existingCatalogRaw.trim()) {
+    try {
+      const parsed = JSON.parse(existingCatalogRaw) as { models?: unknown };
+      if (Array.isArray(parsed.models)) {
+        existingModels = parsed.models.filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry && typeof entry === "object" && !Array.isArray(entry)),
+        );
+      }
+    } catch {
+      existingModels = [];
+    }
+  }
+
+  const bundledSlugs = new Set(
+    bundled
+      .map((entry) => (typeof entry.slug === "string" ? entry.slug.trim() : ""))
+      .filter(Boolean),
+  );
+  // Preserve any custom/Gemini entries from an existing catalog alongside fresh bundled models.
+  const preservedCustom = existingModels
+    .filter((entry) => {
+      const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
+      return Boolean(slug && !bundledSlugs.has(slug));
+    })
+    .map((entry) => formatCodexCatalogEntryName(entry, "openai"));
+
+  const formattedBundled = (bundled.length > 0 ? bundled : existingModels).map((entry) =>
+    formatCodexCatalogEntryName(entry, "openai"),
+  );
+  const finalModels = bundled.length > 0 ? [...formattedBundled, ...preservedCustom] : formattedBundled;
+  if (finalModels.length === 0) {
+    return { changed: false, formattedCount: 0 };
+  }
+
+  let formattedCount = 0;
+  for (const entry of finalModels) {
+    const dn = typeof entry.display_name === "string" ? entry.display_name : "";
+    if (dn && !isExemptExactModelName(dn) && dn.includes(" · ")) {
+      formattedCount++;
+    }
+  }
+
+  await ensurePrivateDir(paths.dir);
+  const nextCatalogRaw = JSON.stringify({ models: finalModels }, null, 2) + "\n";
+  let changed = false;
+  if (nextCatalogRaw !== existingCatalogRaw) {
+    await writePrivateFileAtomic(paths.catalogPath, nextCatalogRaw);
+    changed = true;
+  }
+
+  // Ensure config.toml points model_catalog_json at our normalized catalog if not already set.
+  const existingToml = hasCfg ? await readFile(paths.configPath, "utf8").catch(() => "") : "";
+  const parsedToml = extractCodexSyncedFields(existingToml);
+  if (parsedToml.catalogPath !== paths.catalogPath) {
+    await ensureFirstTimeBackup(paths.configPath);
+    const nextToml = upsertCodexTopLevelCatalog(existingToml, paths.catalogPath);
+    await writePrivateFileAtomic(paths.configPath, nextToml);
+    changed = true;
+  }
+
+  return { changed, formattedCount };
+}
+
+async function normalizePiModelsOnDisk(
+  ctx: PathResolveEnv,
+): Promise<{ changed: boolean; formattedCount: number }> {
+  const paths = resolvePiPaths(ctx);
+  const [hasBin, hasCfg, hasDir] = await Promise.all([
+    isBinaryOnHost("pi", ctx),
+    fileExists(paths.configPath),
+    fileExists(paths.dir),
+  ]);
+  if (!hasBin && !hasCfg && !hasDir) {
+    return { changed: false, formattedCount: 0 };
+  }
+
+  const existingRaw = hasCfg ? await readFile(paths.configPath, "utf8").catch(() => "") : "";
+  const modelsStore = await readPiModelsStoreSafe(paths.modelsStorePath);
+  if (!existingRaw.trim() && Object.keys(modelsStore).length === 0) {
+    return { changed: false, formattedCount: 0 };
+  }
+
+  const normalized = applyPiModelNamingToJson(existingRaw, modelsStore);
+  if (normalized.changed) {
+    await ensurePrivateDir(paths.dir);
+    await ensureFirstTimeBackup(paths.configPath);
+    await writePrivateFileAtomic(paths.configPath, normalized.content);
+  }
+  return { changed: normalized.changed, formattedCount: normalized.formattedCount };
+}
+
+async function normalizeOpenCodeModelsOnDisk(
+  ctx: PathResolveEnv,
+): Promise<{ changed: boolean; formattedCount: number }> {
+  const configPath = await pickOpenCodeConfigPath(ctx);
+  const configDir = dirname(configPath);
+  const [hasBin, hasCfg, hasDir] = await Promise.all([
+    isBinaryOnHost("opencode", ctx),
+    fileExists(configPath),
+    fileExists(configDir),
+  ]);
+  if (!hasBin && !hasCfg && !hasDir) {
+    return { changed: false, formattedCount: 0 };
+  }
+
+  let changed = false;
+  let formattedCount = 0;
+  if (hasCfg) {
+    const existingRaw = await readFile(configPath, "utf8").catch(() => "");
+    if (existingRaw.trim()) {
+      const normalized = applyOpenCodeModelNamingToJsonc(existingRaw);
+      formattedCount += normalized.formattedCount;
+      if (normalized.changed) {
+        await ensureFirstTimeBackup(configPath);
+        await writePrivateFileAtomic(configPath, normalized.content);
+        changed = true;
+      }
+    }
+  }
+
+  if (await ensureOpenCodeModelNamingPlugin(configDir, ctx.platform)) {
+    changed = true;
+  }
+
+  return { changed, formattedCount };
+}
+
 function createCodexAdapter(): HarnessAdapter {
   return {
     id: "codex",
@@ -1128,12 +1310,14 @@ function createPiAdapter(): HarnessAdapter {
       await ensurePrivateDir(paths.dir);
       const backupPath = await ensureFirstTimeBackup(paths.configPath);
       const existing = await readFile(paths.configPath, "utf8").catch(() => "");
-      const next = mergePiModelsJson(existing, {
+      const merged = mergePiModelsJson(existing, {
         baseUrl: ctx.gateway.openaiBaseUrl,
         apiKey: ctx.gateway.apiKey,
         api: ctx.piWireApi,
         models: ctx.gateway.models,
       });
+      const modelsStore = await readPiModelsStoreSafe(paths.modelsStorePath);
+      const next = applyPiModelNamingToJson(merged, modelsStore).content;
       await writePrivateFileAtomic(paths.configPath, next);
 
       // Migrate legacy Antigravitly defaultProvider in settings.json so Pi keeps resolving the default.
@@ -1376,12 +1560,14 @@ function createOpenCodeAdapter(): HarnessAdapter {
       const backupPath = await ensureFirstTimeBackup(configPath);
       const existing = await readFile(configPath, "utf8").catch(() => "");
       const apiKeyRef = buildOpenCodeApiKeyRef(ctx.gateway.apiKeyFilePath, ctx.platform);
-      const next = mergeOpenCodeJsonc(existing, {
+      const merged = mergeOpenCodeJsonc(existing, {
         baseUrl: ctx.gateway.openaiBaseUrl,
         apiKeyRef,
         models: ctx.gateway.models,
       });
+      const next = applyOpenCodeModelNamingToJsonc(merged).content;
       await writePrivateFileAtomic(configPath, next);
+      await ensureOpenCodeModelNamingPlugin(dirname(configPath), ctx.platform).catch(() => {});
       const harness = await this.inspect(ctx);
       return {
         harness,
@@ -1529,6 +1715,37 @@ export function createHarnessManager(
           await adapter.sync(ctx).catch(() => {});
         }
       }
+    },
+
+    /**
+     * Applies `"Provider · Model"` display naming to all models in the requested installed
+     * harnesses (`pi`, `codex`, `opencode`), leaving the 10 exact exempt names untouched.
+     * Works independently of whether the local Gem gateway is running.
+     */
+    async applyModelNaming(ids: readonly HarnessId[]): Promise<HarnessId[]> {
+      const envOpts: PathResolveEnv = {
+        platform: process.platform,
+        homeDir: homedir(),
+        env: process.env,
+      };
+      const applied: HarnessId[] = [];
+      for (const id of new Set(ids)) {
+        try {
+          if (id === "pi") {
+            const res = await normalizePiModelsOnDisk(envOpts);
+            if (res.changed || res.formattedCount > 0) applied.push("pi");
+          } else if (id === "codex") {
+            const res = await normalizeCodexModelCatalogOnDisk(envOpts);
+            if (res.changed || res.formattedCount > 0) applied.push("codex");
+          } else if (id === "opencode") {
+            const res = await normalizeOpenCodeModelsOnDisk(envOpts);
+            if (res.changed || res.formattedCount > 0) applied.push("opencode");
+          }
+        } catch {
+          // Best-effort naming normalization should never abort Update All.
+        }
+      }
+      return applied;
     },
   };
 }

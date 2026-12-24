@@ -32,6 +32,13 @@ import {
   GEM_MAX_PROMPT_CHARS,
 } from "../server/gem/tool-bridge";
 import { executeLocalTool } from "../server/gem/local-tools";
+import { buildCodexModelCatalogJson } from "../server/harnesses";
+import {
+  applyOpenCodeModelNamingToJsonc,
+  applyPiModelNamingToJson,
+  EXEMPT_EXACT_MODEL_NAMES,
+  formatProviderModelName,
+} from "../server/model-naming";
 import {
   createAntigravitlyProvider,
   MAX_AGENT_TOOL_ROUNDS,
@@ -912,12 +919,13 @@ describe("Reconnect browser-login fallback, slot-shift recovery & strict account
 });
 
 describe("v1.0.9 icon color, long-running Gemini resilience & session recovery", () => {
-  it("assets/gemini.svg passes Paseo validation and styles muted grey in web/desktop while keeping currentColor", async () => {
+  it("assets/gemini.svg passes Paseo validation and uses direct theme muted fill without black currentColor trap", async () => {
     const svgPath = join(import.meta.dirname, "..", "assets", "gemini.svg");
     const svg = await readFile(svgPath, "utf8");
     expect(findSvgIconProblem(svg)).toBeNull();
-    expect(svg).toContain('fill="currentColor"');
-    expect(svg).toContain("var(--colors-foreground-muted, currentColor)");
+    expect(svg).toContain('fill="var(--colors-foreground-muted, #a1a1aa)"');
+    expect(svg).toContain('fill="#8e8e93"');
+    expect(svg).not.toContain('fill="currentColor"');
   });
 
   it("supports >12 continuous agentic tool rounds and transparently retries transient round errors", async () => {
@@ -1267,5 +1275,186 @@ describe("v1.0.9 icon color, long-running Gemini resilience & session recovery",
     expect(turnRes.text).toBe("Recovered mid-session!");
 
     await accounts.close();
+  });
+});
+
+describe('v1.0.10 "Provider · Model" naming across Pi, Codex, and OpenCode', () => {
+  it("leaves exact matches of all 10 exempt names untouched while formatting all other models", () => {
+    const expectedExempt = [
+      "Atom",
+      "Bolt",
+      "Core",
+      "Deep",
+      "Edge",
+      "Flash",
+      "Lite",
+      "Next",
+      "Pro",
+      "Ultra",
+    ];
+    expect([...EXEMPT_EXACT_MODEL_NAMES]).toEqual(expectedExempt);
+
+    for (const exempt of expectedExempt) {
+      expect(formatProviderModelName("Unsloth", exempt)).toBe(exempt);
+      expect(formatProviderModelName("FreeLLMAPI", exempt)).toBe(exempt);
+      expect(formatProviderModelName("openai", exempt)).toBe(exempt);
+    }
+
+    // Non-exact names containing exempt words still get "Provider · Model".
+    expect(formatProviderModelName("kimi-coding", "Kimi K3.1 Pro")).toBe("Kimi · Kimi K3.1 Pro");
+    expect(formatProviderModelName("radius", "DeepSeek V4.1 Flash")).toBe(
+      "Radius · DeepSeek V4.1 Flash",
+    );
+    expect(formatProviderModelName("github-copilot", "Claude Haiku 4.5 (latest)")).toBe(
+      "Copilot · Claude Haiku 4.5 (latest)",
+    );
+    expect(formatProviderModelName("openai", "GPT-6.3-Astra")).toBe("OpenAI · GPT-6.3-Astra");
+    expect(formatProviderModelName("minimax", "MiniMax-M2.7")).toBe("MiniMax · M2.7");
+    expect(formatProviderModelName("xai", "Grok 4.7")).toBe("xAI · Grok 4.7");
+    expect(formatProviderModelName("meta", "Muse Spark 1.3")).toBe("Meta · Muse Spark 1.3");
+    // Idempotent when already formatted.
+    expect(formatProviderModelName("gemini", "Gemini · Neon")).toBe("Gemini · Neon");
+    expect(formatProviderModelName("openai", "OpenAI · GPT-6.3-Astra")).toBe(
+      "OpenAI · GPT-6.3-Astra",
+    );
+  });
+
+  it("applies Provider · Model across Pi custom models and models-store built-in providers cleanly", () => {
+    const existingModelsJson = JSON.stringify({
+      $schema: "https://pi.dev/models.schema.json",
+      providers: {
+        Unsloth: {
+          name: "Unsloth",
+          baseUrl: "http://127.0.0.1:8888/v1",
+          api: "openai-completions",
+          apiKey: "k",
+          models: [
+            { id: "atom", name: "Atom" },
+            { id: "edge", name: "Edge" },
+            { id: "custom-7b", name: "Custom 7B" },
+          ],
+        },
+        FreeLLMAPI: {
+          name: "FreeLLMAPI",
+          baseUrl: "http://127.0.0.1:31415/v1",
+          api: "openai-completions",
+          apiKey: "k",
+          models: [
+            { id: "auto:flash", name: "Flash" },
+            { id: "auto:lite", name: "Lite" },
+            { id: "auto:next", name: "Next" },
+            { id: "auto", name: "Pro" },
+            { id: "fusion", name: "Ultra" },
+          ],
+        },
+        Gemini: {
+          name: "Gemini",
+          baseUrl: "http://127.0.0.1:18081/v1",
+          api: "openai-completions",
+          apiKey: "k",
+          models: [{ id: "gemini-neon", name: "Gemini · Neon" }],
+        },
+      },
+    });
+
+    const modelsStore = {
+      "github-copilot": {
+        models: [
+          { id: "claude-fable-5.2", name: "Claude Fable 5.2", type: "chat" },
+          { id: "gpt-6-luna-decisions", name: "GPT-6 Luna Decisions", type: "classifier" },
+        ],
+      },
+      radius: {
+        models: [
+          { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", type: "chat" },
+          { id: "flux-3-image", name: "Flux 3 Image", type: "image" },
+        ],
+      },
+      "kimi-coding": {
+        models: [{ id: "k3", name: "Kimi K3", type: "chat" }],
+      },
+    };
+
+    const first = applyPiModelNamingToJson(existingModelsJson, modelsStore);
+    expect(first.changed).toBe(true);
+    const parsed = JSON.parse(first.content);
+
+    // Exempt models untouched, non-exempt custom model formatted.
+    expect(parsed.providers.Unsloth.models.map((m: { name: string }) => m.name)).toEqual([
+      "Atom",
+      "Edge",
+      "Unsloth · Custom 7B",
+    ]);
+    expect(parsed.providers.FreeLLMAPI.models.map((m: { name: string }) => m.name)).toEqual([
+      "Flash",
+      "Lite",
+      "Next",
+      "Pro",
+      "Ultra",
+    ]);
+    expect(parsed.providers.Gemini.models[0].name).toBe("Gemini · Neon");
+
+    // Built-in providers routed to exact Pi override maps by model type.
+    expect(parsed.providers["github-copilot"].modelOverrides["claude-fable-5.2"].name).toBe(
+      "Copilot · Claude Fable 5.2",
+    );
+    expect(
+      parsed.providers["github-copilot"].classifierModelOverrides["gpt-6-luna-decisions"].name,
+    ).toBe("Copilot · GPT-6 Luna Decisions");
+    expect(parsed.providers.radius.modelOverrides["deepseek-v4.1-flash"].name).toBe(
+      "Radius · DeepSeek V4.1 Flash",
+    );
+    expect(parsed.providers.radius.imageModelOverrides["flux-3-image"].name).toBe(
+      "Radius · Flux 3 Image",
+    );
+    expect(parsed.providers["kimi-coding"].modelOverrides.k3.name).toBe("Kimi · Kimi K3");
+
+    // Second pass is strictly idempotent.
+    const second = applyPiModelNamingToJson(first.content, modelsStore);
+    expect(second.changed).toBe(false);
+    expect(second.formattedCount).toBe(0);
+  });
+
+  it("formats Codex bundled models as OpenAI · Model while keeping exempt names and Gemini models intact", () => {
+    const raw = buildCodexModelCatalogJson({
+      bundledModels: [
+        { slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list", priority: 1 },
+        { slug: "gpt-6.1-terra", display_name: "GPT-6.1 Terra", visibility: "list", priority: 2 },
+        { slug: "pinned-pro", display_name: "Pro", visibility: "list", priority: 3 },
+      ],
+      models: [{ id: "gemini-neon", label: "Gemini · Neon", reasoning: true }],
+    });
+    const parsed = JSON.parse(raw) as {
+      models: Array<{ slug: string; display_name: string }>;
+    };
+    expect(parsed.models.map((m) => [m.slug, m.display_name])).toEqual([
+      ["gpt-6.3-astra", "OpenAI · GPT-6.3-Astra"],
+      ["gpt-6.1-terra", "OpenAI · GPT-6.1 Terra"],
+      ["pinned-pro", "Pro"],
+      ["gemini-neon", "Gemini · Neon"],
+    ]);
+  });
+
+  it("formats OpenCode custom providers while preserving comments and exempt names", () => {
+    const rawJsonc = [
+      "{",
+      "  // Keep top comment",
+      '  "provider": {',
+      '    "Unsloth": { "name": "Unsloth", "models": { "atom": { "name": "Atom" }, "qwen": { "name": "Qwen 3.8" } } },',
+      '    "FreeLLMAPI": { "name": "FreeLLMAPI", "models": { "auto": { "name": "Pro" }, "fusion": { "name": "Ultra" } } },',
+      '    "openai": { "name": "OpenAI", "models": { "gpt-6": { "name": "GPT-6" } } }',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+
+    const res = applyOpenCodeModelNamingToJsonc(rawJsonc);
+    expect(res.changed).toBe(true);
+    expect(res.content).toContain("// Keep top comment");
+    expect(res.content).toContain('"Atom"');
+    expect(res.content).toContain('"Pro"');
+    expect(res.content).toContain('"Ultra"');
+    expect(res.content).toContain('"Unsloth · Qwen 3.8"');
+    expect(res.content).toContain('"OpenAI · GPT-6"');
   });
 });

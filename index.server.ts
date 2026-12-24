@@ -520,6 +520,18 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    // Apply "Provider · Model" display naming to all models in every updated installed harness
+    // (Pi, Codex, OpenCode), leaving the 10 exact exempt names untouched.
+    const harnessToolsToNormalize = tools.filter(
+      (t): t is HarnessId => t === "pi" || t === "opencode" || t === "codex",
+    );
+    if (harnessToolsToNormalize.length > 0) {
+      const normalized = await harnesses.applyModelNaming(harnessToolsToNormalize).catch(() => []);
+      for (const id of normalized) {
+        if (!resyncedHarnesses.includes(id)) resyncedHarnesses.push(id);
+      }
+    }
+
     const providersToRefresh: string[] = [];
     if (tools.includes("agy")) providersToRefresh.push("antigravity");
     if (tools.includes("gem")) providersToRefresh.push(PROVIDER_ID);
