@@ -208,16 +208,21 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    // Keep request.env.HOME at the real user home on POSIX so Paseo's built-in `antigravity`
+    // usage source does not spawn duplicate unlabeled host cards per active isolated session;
+    // agy acp binds OAuth strictly via `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`.
     const extraEnv: Record<string, string> = {
-      HOME: isolatedHome,
-      USERPROFILE: isolatedHome,
+      ANTIGRAVITLY_AGY_ACCOUNT_ID: match.id,
       PASEO_AGY_REAL_HOME: realHome,
       PASEO_AGY_AUTH_GEMINI_DIR: isolatedGeminiDir,
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     };
+    if (process.platform === "win32") {
+      extraEnv.HOME = isolatedHome;
+      extraEnv.USERPROFILE = isolatedHome;
+    }
 
-    // Ensure sibling wrappers (SKILLsly / MCPsly) still locate `~/.local/bin/agy` on PATH even
-    // while `HOME` in `request.env` points at `isolatedHome` for Paseo's usage tracking.
+    // Ensure sibling wrappers (SKILLsly / MCPsly) still locate `~/.local/bin/agy` on PATH.
     if (process.platform !== "win32") {
       const localBin = join(realHome, ".local", "bin");
       const existingPath = request.env?.PATH ?? process.env.PATH ?? "";
@@ -264,6 +269,9 @@ export default function contribute(server: PluginServerContext) {
       };
     }
 
+    // Fallback when an unrecognized wrapper owns request.wrap without PASEO_AGY_GEMINI_DIR.
+    extraEnv.HOME = isolatedHome;
+    extraEnv.USERPROFILE = isolatedHome;
     return {
       ...request,
       env: {

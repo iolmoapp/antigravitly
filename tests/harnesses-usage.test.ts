@@ -786,23 +786,30 @@ describe("Provider-scoped single-account usage discovery and expired session det
     expect(await source.discover({ kind: "session", provider: "codex", env: {} })).toHaveLength(0);
   });
 
-  it("publishes every connected Antigravity account with its explicit email label globally and stays empty for session popovers", async () => {
+  it("publishes only isolated Antigravity accounts globally (avoiding system duplicates) and resolves isolated session scope with matching key", async () => {
     const source = createExtraAntigravityUsageSource(mockAccounts as never, mockAgy as never);
     const discovered = await source.discover({ kind: "global" });
-    expect(discovered).toHaveLength(2);
-    expect(discovered.map((entry) => entry.label)).toEqual([
-      "iolmoapp@gmail.com",
-      "olmopallaroni@gmail.com",
-    ]);
-    expect(
-      await source.discover({ kind: "session", provider: "antigravity", env: {} }),
-    ).toHaveLength(0);
+    expect(discovered).toHaveLength(1);
+    expect(discovered.map((entry) => entry.label)).toEqual(["iolmoapp@gmail.com"]);
+
+    const isolatedSession = await source.discover({
+      kind: "session",
+      provider: "antigravity",
+      env: { ANTIGRAVITLY_AGY_ACCOUNT_ID: ACC_ONE },
+    });
+    expect(isolatedSession).toHaveLength(1);
+    expect(isolatedSession[0].key).toBe(discovered[0].key);
+    expect(isolatedSession[0].label).toBe("iolmoapp@gmail.com");
+
     expect(
       await source.discover({
         kind: "session",
         provider: "antigravity",
-        env: { HOME: `/tmp/agy-home/${ACC_ONE}` },
+        env: { ANTIGRAVITLY_AGY_ACCOUNT_ID: ACC_TWO },
       }),
+    ).toHaveLength(0);
+    expect(
+      await source.discover({ kind: "session", provider: "antigravity", env: {} }),
     ).toHaveLength(0);
     expect(
       await source.discover({ kind: "session", provider: "antigravitly", env: {} }),

@@ -224,27 +224,55 @@ export function createAntigravitlyUsageSource(
 
 /**
  * Additional isolated Antigravity (`agy`) accounts usage source for Settings > Usage.
- * In active Antigravity sessions, Paseo's built-in Antigravity source already queries the
- * single active account via the session's resolved HOME, so session scope returns empty here.
+ * Paseo's built-in Antigravity source already reports the host's system-signed-in account,
+ * so this source publishes only isolated accounts (avoiding duplicate cards for the same account)
+ * and scopes active isolated Antigravity sessions via ANTIGRAVITLY_AGY_ACCOUNT_ID.
  */
 export function createExtraAntigravityUsageSource(
   accounts: AccountManager,
   antigravity: AntigravityManager,
 ): UsageSourceRegistration {
+  const buildEntry = (
+    account: { id: string; label: string; email: string },
+    signedInEmail: string | null,
+  ) => {
+    const displayEmail = signedInEmail || account.email;
+    const label =
+      signedInEmail && !googleEmailsMatch(signedInEmail, account.email)
+        ? formatUsageAccountLabel(account.label, displayEmail)
+        : formatUsageAccountLabel(account.label, account.email);
+    return {
+      key: hashAccountKey(`antigravitly:agy:${account.id}`),
+      label,
+      harness: "Antigravity",
+      provider: "antigravity",
+      input: { accountId: account.id },
+    };
+  };
+
   return {
     id: AGY_USAGE_SOURCE_ID,
     label: "Antigravity",
     icon: "assets/antigravity.svg",
     providers: ["antigravity"],
-    locatorEnvKeys: ["HOME", "USERPROFILE"],
+    locatorEnvKeys: ["ANTIGRAVITLY_AGY_ACCOUNT_ID"],
     input: usageLocatorSchema,
     refresh: "automatic",
     cacheTtlMs: 300_000,
 
     async discover(scope: UsageScope) {
-      // Built-in Antigravity usage already reports the single selected account for a session.
       if (scope.kind === "session") {
-        return [];
+        if (scope.provider !== "antigravity") {
+          return [];
+        }
+        const envAccountId = (scope.env.ANTIGRAVITLY_AGY_ACCOUNT_ID ?? "").trim();
+        if (!envAccountId) return [];
+        const { accounts: all } = await accounts.list();
+        const target = all.find((acc) => acc.id === envAccountId);
+        if (!target) return [];
+        const link = await antigravity.resolveLinkForAccount(target);
+        if (!link.connected || link.mode !== "isolated") return [];
+        return [buildEntry(target, link.signedInEmail)];
       }
 
       const { accounts: all } = await accounts.list();
@@ -265,21 +293,9 @@ export function createExtraAntigravityUsageSource(
       );
 
       for (const { account, link } of links) {
-        // Publish every connected Antigravity account (isolated or system-matched) with its
-        // explicit email label so no account depends on Paseo's unlabeled built-in card.
-        if (!link.connected || link.mode === "unlinked") continue;
-        const displayEmail = link.signedInEmail || account.email;
-        const label =
-          link.signedInEmail && !googleEmailsMatch(link.signedInEmail, account.email)
-            ? formatUsageAccountLabel(account.label, displayEmail)
-            : formatUsageAccountLabel(account.label, account.email);
-        extraAccounts.push({
-          key: hashAccountKey(`antigravitly:agy:${account.id}`),
-          label,
-          harness: "Antigravity",
-          provider: "antigravity",
-          input: { accountId: account.id },
-        });
+        // Skip the host system-matched account so it never duplicates Paseo's built-in Antigravity card.
+        if (!link.connected || link.mode !== "isolated") continue;
+        extraAccounts.push(buildEntry(account, link.signedInEmail));
       }
 
       return extraAccounts;

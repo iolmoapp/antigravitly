@@ -65,12 +65,14 @@ export function StatusBadge({
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
+        minHeight: 24,
         paddingHorizontal: 9,
         paddingVertical: 3,
         borderRadius: 999,
         borderWidth: 1,
         borderColor: toneColor,
         backgroundColor: colors.surface1,
+        flexShrink: 0,
       }}
     >
       <View
@@ -81,7 +83,18 @@ export function StatusBadge({
           backgroundColor: toneColor,
         }}
       />
-      <Text style={{ color: toneColor, fontSize: sizes.sm, fontWeight: "600" }}>{label}</Text>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: toneColor,
+          fontSize: sizes.sm,
+          lineHeight: sizes.sm + 4,
+          fontWeight: "500",
+          includeFontPadding: false,
+        }}
+      >
+        {label}
+      </Text>
     </View>
   );
 }
@@ -133,17 +146,30 @@ export function ActionButton({
         alignItems: "center",
         justifyContent: "center",
         gap: 6,
-        paddingVertical: 8,
+        minHeight: 34,
+        paddingVertical: 7,
         paddingHorizontal: 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor,
         backgroundColor,
         opacity: disabled ? 0.5 : 1,
+        flexShrink: 0,
       }}
     >
       {icon ? <Icon name={icon} size={14} color={textColor} /> : null}
-      <Text style={{ color: textColor, fontSize: sizes.sm, fontWeight: "600" }}>{label}</Text>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: textColor,
+          fontSize: sizes.sm,
+          lineHeight: sizes.sm + 4,
+          fontWeight: "500",
+          includeFontPadding: false,
+        }}
+      >
+        {label}
+      </Text>
     </Pressable>
   );
 }
