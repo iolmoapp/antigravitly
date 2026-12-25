@@ -34,21 +34,12 @@ function shortPlanBadge(planLabel: string | null | undefined): string {
 }
 
 /**
- * Formats a concise account footer label so narrow mobile cards never truncate the email
- * when the account label is just the email's local-part prefix.
+ * Formats an email-only account footer label for Usage cards so every account shows strictly
+ * its email address cleanly across desktop and narrow mobile cards.
  */
 export function formatUsageAccountLabel(label: string, email: string): string {
-  const cleanLabel = label.trim();
   const cleanEmail = email.trim().toLowerCase();
-  if (!cleanLabel) return cleanEmail;
-  const localPart = cleanEmail.split("@")[0] ?? "";
-  if (
-    cleanLabel.toLowerCase() === cleanEmail ||
-    (localPart && cleanLabel.toLowerCase() === localPart)
-  ) {
-    return cleanEmail;
-  }
-  return `${cleanLabel} (${cleanEmail})`;
+  return cleanEmail || label.trim();
 }
 
 /**

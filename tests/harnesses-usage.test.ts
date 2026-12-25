@@ -41,6 +41,7 @@ import {
   createExtraAntigravityUsageSource,
   formatAntigravityUsageReport,
   formatGeminiUsageReport,
+  formatUsageAccountLabel,
 } from "../server/usage-source";
 import { ANTIGRAVITLY_MODES, THINKING_OPTIONS } from "../server/provider";
 import { normalizeEffortOption } from "../shared/contracts";
@@ -787,6 +788,9 @@ describe("Provider-scoped single-account usage discovery and expired session det
   });
 
   it("publishes only isolated Antigravity accounts globally (avoiding system duplicates) and resolves isolated session scope with matching key", async () => {
+    expect(formatUsageAccountLabel("Custom Label", "Info.Adsvantedge@gmail.com")).toBe(
+      "info.adsvantedge@gmail.com",
+    );
     const source = createExtraAntigravityUsageSource(mockAccounts as never, mockAgy as never);
     const discovered = await source.discover({ kind: "global" });
     expect(discovered).toHaveLength(1);

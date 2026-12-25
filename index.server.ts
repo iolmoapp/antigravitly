@@ -98,8 +98,8 @@ export default function contribute(server: PluginServerContext) {
   const pendingAgyReloadAgentIds = new Set<string>();
 
   server.registerProvider(provider.registration);
-  server.registerUsageSource(geminiWebUsageSource);
   server.registerUsageSource(extraAgyUsageSource);
+  server.registerUsageSource(geminiWebUsageSource);
 
   async function resolveEffectiveAgyAccountId(
     requestedId: string | null | undefined,
