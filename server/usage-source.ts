@@ -34,6 +34,24 @@ function shortPlanBadge(planLabel: string | null | undefined): string {
 }
 
 /**
+ * Formats a concise account footer label so narrow mobile cards never truncate the email
+ * when the account label is just the email's local-part prefix.
+ */
+export function formatUsageAccountLabel(label: string, email: string): string {
+  const cleanLabel = label.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanLabel) return cleanEmail;
+  const localPart = cleanEmail.split("@")[0] ?? "";
+  if (
+    cleanLabel.toLowerCase() === cleanEmail ||
+    (localPart && cleanLabel.toLowerCase() === localPart)
+  ) {
+    return cleanEmail;
+  }
+  return `${cleanLabel} (${cleanEmail})`;
+}
+
+/**
  * Pure formatter turning a Gemini Web usage snapshot into Paseo's standalone UsageReport.
  * Uses concise labels so Paseo's compact Usage popover never truncates the source name.
  */
@@ -145,7 +163,7 @@ export function createAntigravitlyUsageSource(
         return [
           {
             key: hashAccountKey(`antigravitly:gemini-web:${selected.id}`),
-            label: `${selected.label} (${selected.email})`,
+            label: formatUsageAccountLabel(selected.label, selected.email),
             harness: "Gemini",
             provider: PROVIDER_ID,
             input: { accountId: selected.id },
@@ -158,7 +176,7 @@ export function createAntigravitlyUsageSource(
         .filter((account) => account.connected)
         .map((account) => ({
           key: hashAccountKey(`antigravitly:gemini-web:${account.id}`),
-          label: `${account.label} (${account.email})`,
+          label: formatUsageAccountLabel(account.label, account.email),
           harness: "Gemini",
           provider: PROVIDER_ID,
           input: { accountId: account.id },
@@ -229,10 +247,7 @@ export function createExtraAntigravityUsageSource(
         return [];
       }
 
-      const [{ accounts: all }, sysEmail] = await Promise.all([
-        accounts.list(),
-        antigravity.getSystemSignedInEmail(),
-      ]);
+      const { accounts: all } = await accounts.list();
 
       const extraAccounts: Array<{
         key: string;
@@ -250,15 +265,17 @@ export function createExtraAntigravityUsageSource(
       );
 
       for (const { account, link } of links) {
-        // Only publish isolated additional accounts here; the host system account is
-        // already rendered by Paseo's built-in Antigravity usage source.
-        if (link.mode !== "isolated" || !link.connected) continue;
-        if (sysEmail && link.signedInEmail && googleEmailsMatch(sysEmail, link.signedInEmail)) {
-          continue;
-        }
+        // Publish every connected Antigravity account (isolated or system-matched) with its
+        // explicit email label so no account depends on Paseo's unlabeled built-in card.
+        if (!link.connected || link.mode === "unlinked") continue;
+        const displayEmail = link.signedInEmail || account.email;
+        const label =
+          link.signedInEmail && !googleEmailsMatch(link.signedInEmail, account.email)
+            ? formatUsageAccountLabel(account.label, displayEmail)
+            : formatUsageAccountLabel(account.label, account.email);
         extraAccounts.push({
           key: hashAccountKey(`antigravitly:agy:${account.id}`),
-          label: `${account.label} (${account.email})`,
+          label,
           harness: "Antigravity",
           provider: "antigravity",
           input: { accountId: account.id },
