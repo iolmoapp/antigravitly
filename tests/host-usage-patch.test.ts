@@ -1,0 +1,385 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  clearHostUsageMetaForTest,
+  getHostUsageMetaSnapshot,
+  installHostUsageJsxPatch,
+  installHostUsagePatch,
+  setHostUsageMeta,
+} from "../client/host-usage-patch";
+import { createAntigravityManager } from "../server/antigravity";
+import { createSettingsStore } from "../server/settings";
+import { agyHostUsageMetaRpc } from "../shared/contracts";
+import {
+  extractEmailOnlyLabel,
+  findHostAgyUsagePropMatch,
+  patchHostAgyUsageProps,
+  propsHaveUnlabeledHostAgy,
+} from "../shared/host-usage";
+
+afterEach(() => {
+  clearHostUsageMetaForTest();
+  vi.useRealTimers();
+});
+
+describe("Host Antigravity usage card email labeling & Antigravitly ordering", () => {
+  it("normalizes email-only labels and strips wrapped label (email) strings", () => {
+    expect(extractEmailOnlyLabel("iolmoapp (iolmoapp@gmail.com)")).toBe("iolmoapp@gmail.com");
+    expect(extractEmailOnlyLabel("Info.Adsvantedge@gmail.com")).toBe("info.adsvantedge@gmail.com");
+    expect(extractEmailOnlyLabel("  ")).toBe("");
+  });
+
+  it("injects email-only host label across top, view, nested, array, flat, and fallback card props", () => {
+    const email = "iolmoapp@gmail.com";
+    const hostNative = {
+      id: "antigravity:d7ad856b4f46",
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      account: {},
+      report: { status: "available", windows: [] },
+    };
+
+    // 1. Top-level native UsageReportEntry
+    expect(findHostAgyUsagePropMatch(hostNative)).toEqual({ kind: "top" });
+    expect(propsHaveUnlabeledHostAgy(hostNative)).toBe(true);
+    const patchedTop = patchHostAgyUsageProps(hostNative, email);
+    expect((patchedTop.account as { label?: string }).label).toBe(email);
+    expect(propsHaveUnlabeledHostAgy(patchedTop)).toBe(false);
+
+    // 2. Nested UsageCard / UsageCardBody `entry` prop
+    const cardProps = {
+      serverId: "srv_1",
+      entry: hostNative,
+      showsFreshnessInline: true,
+    };
+    expect(findHostAgyUsagePropMatch(cardProps)).toEqual({ kind: "nested", key: "entry" });
+    const patchedCard = patchHostAgyUsageProps(cardProps, email);
+    expect((patchedCard.entry as { account?: { label?: string } }).account?.label).toBe(email);
+
+    // 3. Flat destructured props
+    const flatProps = {
+      reportId: "antigravity:d7ad856b4f46",
+      sourceLabel: "Antigravity",
+      accountLabel: null,
+    };
+    expect(findHostAgyUsagePropMatch(flatProps)).toEqual({ kind: "flat" });
+    expect(patchHostAgyUsageProps(flatProps, email).accountLabel).toBe(email);
+
+    // 4. Flat fallback card report (e.g. Context Window popover FallbackUsageCard)
+    const fallbackCardProps = {
+      report: {
+        id: "antigravity:d7ad856b4f46",
+        sourceId: "antigravity",
+        sourceLabel: "Antigravity",
+        provider: "antigravity",
+        accountLabel: null,
+        status: "available",
+        windows: [{ id: "gemini-5h", label: "Gemini · 5h", usedPct: 0 }],
+      },
+      refreshable: true,
+    };
+    expect(findHostAgyUsagePropMatch(fallbackCardProps)).toEqual({
+      kind: "nested",
+      key: "report",
+    });
+    expect(propsHaveUnlabeledHostAgy(fallbackCardProps)).toBe(true);
+    const patchedFallback = patchHostAgyUsageProps(fallbackCardProps, email);
+    expect((patchedFallback.report as { accountLabel?: string }).accountLabel).toBe(email);
+  });
+
+  it("orders Antigravity cards first then Gemini cards in exact Antigravitly order while keeping unrelated providers", () => {
+    const accountOrder = [
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ];
+    const claude = {
+      id: "claude:1",
+      sourceId: "claude",
+      sourceLabel: "Claude",
+      account: { label: "dev@anthropic.test" },
+      report: { status: "available", windows: [] },
+    };
+    const hostAgy = {
+      id: "antigravity:host",
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      account: {},
+      report: { status: "available", windows: [] },
+    };
+    const agyInfo = {
+      id: "antigravitly-agy-accounts:info",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "info.adsvantedge (info.adsvantedge@gmail.com)" },
+      report: { status: "available", windows: [] },
+    };
+    const agyOlmo = {
+      id: "antigravitly-agy-accounts:olmo",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "olmopallaroni@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemOlmo = {
+      id: "antigravitly-gemini-web:olmo",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "olmopallaroni@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemIolmo = {
+      id: "antigravitly-gemini-web:iolmo",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "iolmoapp@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const gemInfo = {
+      id: "antigravitly-gemini-web:info",
+      sourceId: "antigravitly-gemini-web",
+      sourceLabel: "Gemini",
+      account: { label: "info.adsvantedge@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+
+    const viewProps = {
+      serverId: "srv_1",
+      view: {
+        kind: "ready",
+        reports: [hostAgy, gemOlmo, agyOlmo, claude, gemInfo, agyInfo, gemIolmo],
+      },
+    };
+    const patched = patchHostAgyUsageProps(viewProps, "iolmoapp@gmail.com", accountOrder);
+    const out = (
+      patched.view as { reports: Array<{ sourceId: string; account?: { label?: string } }> }
+    ).reports;
+    expect(out.map((r) => `${r.sourceId}:${r.account?.label}`)).toEqual([
+      "antigravitly-agy-accounts:info.adsvantedge@gmail.com",
+      "antigravity:iolmoapp@gmail.com",
+      "antigravitly-agy-accounts:olmopallaroni@gmail.com",
+      "antigravitly-gemini-web:info.adsvantedge@gmail.com",
+      "antigravitly-gemini-web:iolmoapp@gmail.com",
+      "antigravitly-gemini-web:olmopallaroni@gmail.com",
+      "claude:dev@anthropic.test",
+    ]);
+
+    // Idempotent second pass preserves exact referential identity.
+    expect(patchHostAgyUsageProps(patched, "iolmoapp@gmail.com", accountOrder)).toBe(patched);
+  });
+
+  it("chains cleanly with sibling jsx-runtime patches and preserves newer wrappers on cleanup", () => {
+    const baseJsx = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => ({
+      type,
+      props,
+      key,
+    }));
+    const baseJsxs = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => ({
+      type,
+      props,
+      key,
+    }));
+    const fakeRuntime: {
+      jsx: (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
+      jsxs: (type: unknown, props: Record<string, unknown>, key?: unknown) => unknown;
+    } = { jsx: baseJsx, jsxs: baseJsxs };
+
+    // Simulate a sibling plugin (e.g. Forkly) installed BEFORE Antigravitly.
+    const siblingWrappedJsx = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => {
+      // Sibling must NOT see raw unlabeled UsageCard props on our wrapper element.
+      if (typeof type === "function" && "entry" in props) {
+        throw new Error("Sibling plugin double-wrapped AntigravitlyHostUsageWrapper");
+      }
+      return baseJsx(type, props, key);
+    });
+    fakeRuntime.jsx = siblingWrappedJsx;
+
+    const cleanup = installHostUsageJsxPatch(
+      { getServerId: () => "srv_1", requestRefresh: () => {} },
+      fakeRuntime,
+    );
+    expect(cleanup).not.toBeNull();
+
+    const DummyUsageCard = () => null;
+    const unlabeledCardProps = {
+      serverId: "srv_1",
+      entry: {
+        id: "antigravity:host",
+        sourceId: "antigravity",
+        sourceLabel: "Antigravity",
+        account: {},
+        report: { status: "available", windows: [] },
+      },
+    };
+    const wrappedEl = fakeRuntime.jsx(DummyUsageCard, unlabeledCardProps, "card-key") as {
+      type: unknown;
+      props: Record<string, unknown>;
+      key: unknown;
+    };
+    expect(wrappedEl.type).not.toBe(DummyUsageCard);
+    expect(wrappedEl.key).toBe("card-key");
+    expect("__antigravitlyProps" in wrappedEl.props).toBe(true);
+    expect("entry" in wrappedEl.props).toBe(false);
+
+    // Simulate another plugin patching ON TOP of Antigravitly before Antigravitly unloads.
+    const prevAntigravitlyJsx = fakeRuntime.jsx;
+    const newerRef = (type: unknown, props: Record<string, unknown>, key?: unknown) =>
+      prevAntigravitlyJsx(type, props, key);
+    fakeRuntime.jsx = newerRef;
+
+    cleanup!();
+    // Must NOT overwrite newerRef; pass-through remains intact.
+    expect(fakeRuntime.jsx).toBe(newerRef);
+    const passthrough = fakeRuntime.jsx(DummyUsageCard, { plain: true }, "k2") as {
+      type: unknown;
+      props: Record<string, unknown>;
+    };
+    expect(passthrough.type).toBe(DummyUsageCard);
+  });
+
+  it("retries lightweight agy.host-usage-meta RPC on boot failure or null email until resolved", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const mockClient = {
+      rpc: vi.fn(async (rpc: unknown) => {
+        expect(rpc).toBe(agyHostUsageMetaRpc);
+        calls += 1;
+        if (calls === 1) throw new Error("relay not ready");
+        if (calls === 2) return { hostAgyEmail: null, accountOrder: ["info.adsvantedge@gmail.com"] };
+        return {
+          hostAgyEmail: "iolmoapp@gmail.com",
+          accountOrder: [
+            "info.adsvantedge@gmail.com",
+            "iolmoapp@gmail.com",
+            "olmopallaroni@gmail.com",
+          ],
+        };
+      }),
+      paseo: {
+        hosts: {
+          list: vi.fn(async () => ({ self: { serverId: "srv_mobile" } })),
+        },
+      },
+    };
+
+    const cleanup = installHostUsagePatch(mockClient as never);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(getHostUsageMetaSnapshot("srv_mobile").hostAgyEmail).toBeNull();
+
+    // First retry at 2s returns null email -> schedules 5s retry
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(calls).toBe(2);
+    expect(getHostUsageMetaSnapshot("srv_mobile").hostAgyEmail).toBeNull();
+
+    // Second retry at 5s succeeds -> populates email & order and stops retrying
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls).toBe(3);
+    expect(getHostUsageMetaSnapshot("srv_mobile")).toEqual({
+      hostAgyEmail: "iolmoapp@gmail.com",
+      accountOrder: [
+        "info.adsvantedge@gmail.com",
+        "iolmoapp@gmail.com",
+        "olmopallaroni@gmail.com",
+      ],
+    });
+    // Nested components without serverId resolve the same fallback snapshot cleanly.
+    expect(getHostUsageMetaSnapshot(undefined).hostAgyEmail).toBe("iolmoapp@gmail.com");
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toBe(3);
+    cleanup();
+  });
+
+  it("updates per-server and fallback snapshots via setHostUsageMeta", () => {
+    setHostUsageMeta("srv_a", {
+      hostAgyEmail: "IolmoApp@Gmail.com",
+      accountOrder: ["Info.Adsvantedge@gmail.com", "iolmoapp@gmail.com"],
+    });
+    expect(getHostUsageMetaSnapshot("srv_a")).toEqual({
+      hostAgyEmail: "iolmoapp@gmail.com",
+      accountOrder: ["info.adsvantedge@gmail.com", "iolmoapp@gmail.com"],
+    });
+    expect(getHostUsageMetaSnapshot()).toEqual({
+      hostAgyEmail: "iolmoapp@gmail.com",
+      accountOrder: ["info.adsvantedge@gmail.com", "iolmoapp@gmail.com"],
+    });
+  });
+});
+
+describe("System Antigravity email disk persistence & boot-timeout resilience", () => {
+  it("persists verified host email, returns immediately on cold boot, falls back on transient failure, and clears on explicit sign-out", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "antigravitly-sys-email-"));
+    try {
+      const settingsStore = createSettingsStore(dir);
+      let mode: "ok" | "timeout" | "signed_out" = "ok";
+      const statusCalls = vi.fn(async () => {
+        if (mode === "ok") {
+          return { ok: true, stdout: "Signed in as iolmoapp@gmail.com (Google OAuth).\n", stderr: "" };
+        }
+        if (mode === "timeout") {
+          return { ok: false, stdout: "", stderr: "ETIMEDOUT" };
+        }
+        return { ok: true, stdout: "Not signed in.\n", stderr: "" };
+      });
+
+      // 1. First run verifies live and persists to disk.
+      const mgr1 = createAntigravityManager(dir, settingsStore, {
+        checkSystemLoginStatus: statusCalls,
+      });
+      expect(await mgr1.getSystemSignedInEmail()).toBe("iolmoapp@gmail.com");
+      const persistedRaw = JSON.parse(
+        await readFile(join(dir, ".antigravitly-system-agy-email.json"), "utf8"),
+      ) as { email: string };
+      expect(persistedRaw.email).toBe("iolmoapp@gmail.com");
+
+      // 2. Cold boot with transient timeout still returns persisted email immediately & on forced retry.
+      mode = "timeout";
+      const mgr2 = createAntigravityManager(dir, settingsStore, {
+        checkSystemLoginStatus: statusCalls,
+      });
+      expect(await mgr2.getSystemSignedInEmail()).toBe("iolmoapp@gmail.com");
+      expect(await mgr2.getSystemSignedInEmail(true)).toBe("iolmoapp@gmail.com");
+
+      // 3. Explicit sign-out clears persisted file and returns null.
+      mode = "signed_out";
+      expect(await mgr2.getSystemSignedInEmail(true)).toBeNull();
+      await expect(readFile(join(dir, ".antigravitly-system-agy-email.json"), "utf8")).rejects.toThrow();
+
+      // 4. Cold boot with NO persisted file and transient failure recovers quickly (not stuck 5 min).
+      mode = "timeout";
+      const mgr3 = createAntigravityManager(dir, settingsStore, {
+        checkSystemLoginStatus: statusCalls,
+      });
+      expect(await mgr3.getSystemSignedInEmail()).toBeNull();
+      mode = "ok";
+      expect(await mgr3.getSystemSignedInEmail(true)).toBe("iolmoapp@gmail.com");
+
+      // 5. Cold boot reads pre-existing persisted file without blocking on live CLI.
+      await writeFile(
+        join(dir, ".antigravitly-system-agy-email.json"),
+        JSON.stringify({ email: "cached@gmail.com", updatedAt: new Date().toISOString() }),
+        "utf8",
+      );
+      let resolveSlow!: (v: { ok: boolean; stdout: string; stderr: string }) => void;
+      const slowCheck = vi.fn(
+        () =>
+          new Promise<{ ok: boolean; stdout: string; stderr: string }>((resolve) => {
+            resolveSlow = resolve;
+          }),
+      );
+      const mgr4 = createAntigravityManager(dir, settingsStore, {
+        checkSystemLoginStatus: slowCheck,
+      });
+      expect(await mgr4.getSystemSignedInEmail()).toBe("cached@gmail.com");
+      expect(slowCheck).toHaveBeenCalledTimes(1);
+      resolveSlow({ ok: true, stdout: "Signed in as iolmoapp@gmail.com (Google OAuth).\n", stderr: "" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(await mgr4.getSystemSignedInEmail()).toBe("iolmoapp@gmail.com");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

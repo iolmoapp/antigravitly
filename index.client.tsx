@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { AccountSwitcherComposerItem } from "./client/composer";
+import { installHostUsagePatch } from "./client/host-usage-patch";
 import { ANTIGRAVITLY_ICON } from "./client/icon";
 import { AntigravitlySettings } from "./client/settings";
 import {
@@ -9,6 +10,8 @@ import {
 } from "./client/sidebar";
 
 export default function contribute(client: PluginClientContext) {
+  const removeHostUsagePatch = installHostUsagePatch(client);
+
   const removeScreen = client.addScreen({
     id: ANTIGRAVITLY_SCREEN_ID,
     title: "Antigravitly",
@@ -62,5 +65,6 @@ export default function contribute(client: PluginClientContext) {
     removeSettings();
     removeSidebar();
     removeScreen();
+    removeHostUsagePatch();
   };
 }

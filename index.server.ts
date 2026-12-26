@@ -5,6 +5,7 @@ import {
   agyCancelLoginRpc,
   agyCompleteLoginRpc,
   agyDisconnectRpc,
+  agyHostUsageMetaRpc,
   agyRefreshLoginRpc,
   agySetActiveAccountRpc,
   agyStartLoginRpc,
@@ -433,6 +434,9 @@ export default function contribute(server: PluginServerContext) {
     );
   }
 
+  // Warm persisted/live host Antigravity email in background so Usage cards resolve immediately.
+  void antigravity.getSystemSignedInEmail().catch(() => {});
+
   // On boot, never download or run external CLI installers (`gem`, `agy`, `pi`).
   // Recover expired browser-linked accounts and start the loopback gateway if enabled; if expired
   // accounts remain (e.g. wake-from-sleep before Wi-Fi is ready), retry once after 15s.
@@ -719,6 +723,20 @@ export default function contribute(server: PluginServerContext) {
       }
     }
     return { reloadedCount };
+  });
+
+  server.handle(agyHostUsageMetaRpc, async () => {
+    const [hostAgyEmail, { accounts: all }] = await Promise.all([
+      antigravity.getSystemSignedInEmail().catch(() => null),
+      accounts.list().catch(() => ({ accounts: [] as AccountSummary[], defaultAccountId: null })),
+    ]);
+    const accountOrder = all
+      .map((acc) => acc.email.trim().toLowerCase())
+      .filter((email) => email.includes("@"));
+    return {
+      hostAgyEmail: hostAgyEmail ? hostAgyEmail.trim().toLowerCase() : null,
+      accountOrder,
+    };
   });
 
   server.handle(clearSessionHistoryRpc, async () => {

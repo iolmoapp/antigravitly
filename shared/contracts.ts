@@ -716,6 +716,15 @@ export const agySyncAccountSwitchRpc = defineRpc({
   }),
 });
 
+export const agyHostUsageMetaRpc = defineRpc({
+  name: "agy.host-usage-meta",
+  input: z.object({}),
+  output: z.object({
+    hostAgyEmail: z.string().nullable(),
+    accountOrder: z.array(z.string()),
+  }),
+});
+
 export const clearSessionHistoryRpc = defineRpc({
   name: "sessions.clear-history",
   input: z.object({}),

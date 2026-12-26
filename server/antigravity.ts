@@ -406,12 +406,26 @@ interface PendingOAuthLogin {
   timeout: ReturnType<typeof setTimeout>;
 }
 
-export function createAntigravityManager(dataRoot: string, settingsStore: SettingsStore) {
+export interface AntigravityManagerOptions {
+  /** Test seam for deterministic host `agy login --status` verification. */
+  checkSystemLoginStatus?: () => Promise<{ ok: boolean; stdout: string; stderr: string } | null>;
+}
+
+const SYSTEM_EMAIL_OK_TTL_MS = 5 * 60_000;
+const SYSTEM_EMAIL_FALLBACK_TTL_MS = 15_000;
+const SYSTEM_EMAIL_MISS_TTL_MS = 10_000;
+
+export function createAntigravityManager(
+  dataRoot: string,
+  settingsStore: SettingsStore,
+  options: AntigravityManagerOptions = {},
+) {
   const accountsRoot = join(dataRoot, "accounts");
+  const systemEmailMetaPath = join(dataRoot, ".antigravitly-system-agy-email.json");
   const pendingLogins = new Map<string, PendingOAuthLogin>();
   const usageCache = new Map<string, { value: AntigravityUsageSummary; expiresAt: number }>();
   const usageInFlight = new Map<string, Promise<AntigravityUsageSummary>>();
-  let systemStatusCache: { email: string | null; checkedAt: number } | null = null;
+  let systemStatusCache: { email: string | null; expiresAt: number } | null = null;
   let systemStatusInFlight: Promise<string | null> | null = null;
   const isolatedEmailCache = new Map<
     string,
@@ -481,33 +495,101 @@ export function createAntigravityManager(dataRoot: string, settingsStore: Settin
     ).catch(() => {});
   }
 
-  async function getSystemSignedInEmail(force = false): Promise<string | null> {
-    if (!force && systemStatusCache && Date.now() - systemStatusCache.checkedAt < 5 * 60_000) {
-      return systemStatusCache.email;
+  async function readPersistedSystemEmail(): Promise<string | null> {
+    try {
+      const raw = await readFile(systemEmailMetaPath, "utf8");
+      const parsed = JSON.parse(raw) as { email?: unknown };
+      if (typeof parsed.email === "string" && parsed.email.includes("@")) {
+        return parsed.email.trim().toLowerCase();
+      }
+    } catch {
+      // Cache file absent or unreadable.
     }
-    if (!force && systemStatusInFlight) {
+    return null;
+  }
+
+  async function writePersistedSystemEmail(email: string | null): Promise<void> {
+    if (!email) {
+      await unlink(systemEmailMetaPath).catch(() => {});
+      return;
+    }
+    await mkdir(dirname(systemEmailMetaPath), { recursive: true, mode: 0o700 }).catch(() => {});
+    await writeFile(
+      systemEmailMetaPath,
+      JSON.stringify({ email: email.trim().toLowerCase(), updatedAt: new Date().toISOString() }) + "\n",
+      { encoding: "utf8", mode: 0o600 },
+    ).catch(() => {});
+  }
+
+  async function refreshSystemSignedInEmailLive(): Promise<string | null> {
+    if (systemStatusInFlight) {
       return systemStatusInFlight;
     }
     const job = (async () => {
-      const bin = await resolveAgyBinary();
-      if (!bin) {
-        systemStatusCache = { email: null, checkedAt: Date.now() };
+      let res: { ok: boolean; stdout: string; stderr: string } | null;
+      if (options.checkSystemLoginStatus) {
+        res = await options.checkSystemLoginStatus().catch(() => null);
+      } else {
+        const bin = await resolveAgyBinary();
+        if (!bin) {
+          systemStatusCache = { email: null, expiresAt: Date.now() + SYSTEM_EMAIL_MISS_TTL_MS };
+          return null;
+        }
+        res = await runAgyCommand({
+          binaryPath: bin,
+          isolatedHome: null,
+          args: ["login", "--status"],
+          timeoutMs: 12_000,
+        }).catch(() => ({ ok: false, stdout: "", stderr: "" }));
+      }
+
+      if (res?.ok) {
+        const email = parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`);
+        if (email) {
+          systemStatusCache = { email, expiresAt: Date.now() + SYSTEM_EMAIL_OK_TTL_MS };
+          await writePersistedSystemEmail(email);
+          return email;
+        }
+        // CLI explicitly succeeded with no signed-in user: clear stale persisted email.
+        await writePersistedSystemEmail(null);
+        systemStatusCache = { email: null, expiresAt: Date.now() + SYSTEM_EMAIL_MISS_TTL_MS };
         return null;
       }
-      const res = await runAgyCommand({
-        binaryPath: bin,
-        isolatedHome: null,
-        args: ["login", "--status"],
-        timeoutMs: 8000,
-      }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
-      const email = res.ok ? parseAgyLoginStatusEmail(`${res.stdout}\n${res.stderr}`) : null;
-      systemStatusCache = { email, checkedAt: Date.now() };
-      return email;
+
+      // Transient CLI failure or boot timeout: fall back to last verified email and retry soon.
+      const fallback = await readPersistedSystemEmail();
+      systemStatusCache = {
+        email: fallback,
+        expiresAt: Date.now() + (fallback ? SYSTEM_EMAIL_FALLBACK_TTL_MS : SYSTEM_EMAIL_MISS_TTL_MS),
+      };
+      return fallback;
     })().finally(() => {
       if (systemStatusInFlight === job) systemStatusInFlight = null;
     });
     systemStatusInFlight = job;
     return job;
+  }
+
+  async function getSystemSignedInEmail(force = false): Promise<string | null> {
+    if (!force && systemStatusCache && systemStatusCache.expiresAt > Date.now()) {
+      return systemStatusCache.email;
+    }
+    if (!force && systemStatusInFlight) {
+      return systemStatusInFlight;
+    }
+    if (!force && !systemStatusCache) {
+      // Fast cold-boot path: return last verified host email immediately while verifying live in background.
+      const persisted = await readPersistedSystemEmail();
+      if (persisted) {
+        systemStatusCache = {
+          email: persisted,
+          expiresAt: Date.now() + SYSTEM_EMAIL_FALLBACK_TTL_MS,
+        };
+        void refreshSystemSignedInEmailLive().catch(() => {});
+        return persisted;
+      }
+    }
+    return refreshSystemSignedInEmailLive();
   }
 
   async function getIsolatedSignedInEmail(accountId: string, force = false): Promise<string | null> {
