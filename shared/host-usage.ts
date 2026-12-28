@@ -41,6 +41,81 @@ export function patchSidebarUsageItemProps(
   return { ...props, state: SIDEBAR_USAGE_ENTRY_STATE };
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function isElementLike(
+  value: unknown,
+): value is { type: unknown; key?: unknown; props: Record<string, unknown> } {
+  const rec = asRecord(value);
+  return Boolean(rec && "$$typeof" in rec && asRecord(rec.props));
+}
+
+function containsElementTestID(node: unknown, targetTestID: string, depth = 0): boolean {
+  if (depth > 5 || !node) return false;
+  if (Array.isArray(node)) {
+    return node.some((child) => containsElementTestID(child, targetTestID, depth));
+  }
+  if (!isElementLike(node)) return false;
+  if (node.props.testID === targetTestID) return true;
+  return containsElementTestID(node.props.children, targetTestID, depth + 1);
+}
+
+function isBuiltinUsageFooterItem(item: unknown): boolean {
+  const rec = asRecord(item);
+  return Boolean(rec && rec.kind === "builtin" && rec.id === "usage");
+}
+
+/**
+ * Detects Paseo's Desktop `SidebarFooter` container (`testID="sidebar-footer"`) when its footer
+ * rows child includes Paseo's built-in `usage` item, or Mobile `PhoneListTopView`'s root container
+ * (`[logoLine, usageStrip, pluginsGroup, separator]`) when `usageStrip` wraps `UsageSidebarItem`.
+ * Returns the child index to re-key so a pre-plugin React Compiler cache in `UsageSidebarItem`
+ * remounts cleanly through Antigravitly's `UsageItemButton` entry-mode patch on all platforms.
+ */
+export function findSidebarUsageRemountChildIndex(
+  props: Record<string, unknown>,
+): number | null {
+  if (!Array.isArray(props.children) || props.children.length < 2) return null;
+
+  // 1. Desktop SidebarFooter: <View testID="sidebar-footer">{[footerRows, bottomCapsule]}</View>
+  if (props.testID === "sidebar-footer") {
+    const rowsEl = props.children[0];
+    if (
+      isElementLike(rowsEl) &&
+      Array.isArray(rowsEl.props.visibleItems) &&
+      (rowsEl.props.visibleItems as readonly unknown[]).some(isBuiltinUsageFooterItem)
+    ) {
+      return 0;
+    }
+    return null;
+  }
+
+  // 2. Mobile PhoneListTopView: <View>{[leadingLine(sidebar-phone-logo), usageStrip, pluginsGroup, separator]}</View>
+  if (
+    props.children.length >= 3 &&
+    isElementLike(props.children[0]) &&
+    isElementLike(props.children[1]) &&
+    containsElementTestID(props.children[0], "sidebar-phone-logo")
+  ) {
+    const stripEl = props.children[1];
+    if (
+      !("items" in stripEl.props) &&
+      !("onBeforeNavigate" in stripEl.props) &&
+      !containsElementTestID(stripEl, "sidebar-nav-separator", 1) &&
+      isElementLike(stripEl.props.children) &&
+      typeof stripEl.props.children.type === "function"
+    ) {
+      return 1;
+    }
+  }
+
+  return null;
+}
+
 const SINGLE_REPORT_KEYS = [
   "report",
   "entry",

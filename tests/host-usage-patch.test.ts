@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearHostUsageMetaForTest,
@@ -15,6 +16,7 @@ import { agyHostUsageMetaRpc } from "../shared/contracts";
 import {
   extractEmailOnlyLabel,
   findHostAgyUsagePropMatch,
+  findSidebarUsageRemountChildIndex,
   isSafeUsageWrapperTarget,
   isSidebarUsageItemButtonProps,
   patchHostAgyUsageProps,
@@ -439,6 +441,121 @@ describe("Host Antigravity usage card email labeling & Antigravitly ordering", (
       expect(el.props.label).toBe("Usage");
     } finally {
       cleanup!();
+    }
+  });
+
+  it("re-keys Desktop SidebarFooter and Mobile PhoneListTopView Usage containers once per load to clear stale React Compiler caches", () => {
+    const View = () => null;
+    const FooterRows = () => null;
+    const FooterBottom = () => null;
+    const UsageSidebarItem = () => null;
+    const PhonePluginsGroup = () => null;
+    const SidebarSectionRule = () => null;
+    const PaseoLockup = () => null;
+
+    // 1. Desktop SidebarFooter with builtin usage row
+    const desktopFooterProps = {
+      testID: "sidebar-footer",
+      children: [
+        createElement(FooterRows, {
+          visibleItems: [{ kind: "builtin", key: "usage", id: "usage", visible: true }],
+          onBeforeNavigate: () => {},
+        }),
+        createElement(FooterBottom, {}),
+      ],
+    };
+    expect(findSidebarUsageRemountChildIndex(desktopFooterProps)).toBe(0);
+
+    // Desktop SidebarFooter without builtin usage (e.g. Sidebarly stripped it or user turned it off)
+    const desktopWithoutUsage = {
+      testID: "sidebar-footer",
+      children: [
+        createElement(FooterRows, {
+          visibleItems: [{ kind: "plugin", key: "plugin:foo:bar", visible: true }],
+        }),
+        createElement(FooterBottom, {}),
+      ],
+    };
+    expect(findSidebarUsageRemountChildIndex(desktopWithoutUsage)).toBeNull();
+
+    // 2. Mobile PhoneListTopView with usageStrip wrapping UsageSidebarItem
+    const phoneLeadingLine = createElement(
+      View,
+      {},
+      createElement(
+        View,
+        {},
+        createElement(View, { testID: "sidebar-phone-logo" }, createElement(PaseoLockup, {})),
+      ),
+    );
+    const phoneUsageStrip = createElement(View, { style: { padding: 4 } }, createElement(UsageSidebarItem, {}));
+    const phonePlugins = createElement(PhonePluginsGroup, { items: [], onBeforeNavigate: () => {} });
+    const phoneSep = createElement(SidebarSectionRule, { testID: "sidebar-nav-separator" });
+    const mobileTopProps = {
+      children: [phoneLeadingLine, phoneUsageStrip, phonePlugins, phoneSep],
+    };
+    expect(findSidebarUsageRemountChildIndex(mobileTopProps)).toBe(1);
+
+    // Mobile PhoneListTopView when usageStrip is null (hidden or stripped by Sidebarly)
+    expect(
+      findSidebarUsageRemountChildIndex({
+        children: [phoneLeadingLine, null, phonePlugins, phoneSep],
+      }),
+    ).toBeNull();
+
+    // End-to-end jsx-runtime check: stable key during load, fresh key after reload.
+    const baseJsx = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => ({
+      type,
+      props,
+      key,
+    }));
+    const fakeRuntime = { jsx: baseJsx, jsxs: baseJsx };
+
+    const cleanup1 = installHostUsageJsxPatch(
+      { getServerId: () => "srv_1", requestRefresh: () => {} },
+      fakeRuntime,
+    );
+    expect(cleanup1).not.toBeNull();
+    let firstDesktopKey: string | null = null;
+    let firstMobileKey: string | null = null;
+    try {
+      const d1 = fakeRuntime.jsxs(View, desktopFooterProps) as unknown as {
+        props: { children: Array<{ key: string | null }> };
+      };
+      const d2 = fakeRuntime.jsxs(View, desktopFooterProps) as unknown as {
+        props: { children: Array<{ key: string | null }> };
+      };
+      firstDesktopKey = d1.props.children[0]!.key;
+      expect(firstDesktopKey).toMatch(/^antigravitly-usage-entry-\d+$/);
+      expect(d2.props.children[0]!.key).toBe(firstDesktopKey);
+
+      const m1 = fakeRuntime.jsxs(View, mobileTopProps) as unknown as {
+        props: { children: Array<{ key: string | null }> };
+      };
+      const m2 = fakeRuntime.jsxs(View, mobileTopProps) as unknown as {
+        props: { children: Array<{ key: string | null }> };
+      };
+      firstMobileKey = m1.props.children[1]!.key;
+      expect(firstMobileKey).toBe(firstDesktopKey);
+      expect(m2.props.children[1]!.key).toBe(firstMobileKey);
+    } finally {
+      cleanup1!();
+    }
+
+    // Reloading plugin produces a fresh mountKey so a stale mounted sidebar remounts cleanly.
+    const cleanup2 = installHostUsageJsxPatch(
+      { getServerId: () => "srv_1", requestRefresh: () => {} },
+      fakeRuntime,
+    );
+    expect(cleanup2).not.toBeNull();
+    try {
+      const d3 = fakeRuntime.jsxs(View, desktopFooterProps) as unknown as {
+        props: { children: Array<{ key: string | null }> };
+      };
+      expect(d3.props.children[0]!.key).not.toBe(firstDesktopKey);
+      expect(d3.props.children[0]!.key).toMatch(/^antigravitly-usage-entry-\d+$/);
+    } finally {
+      cleanup2!();
     }
   });
 

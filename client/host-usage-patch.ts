@@ -1,9 +1,10 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { useEffect, useSyncExternalStore } from "react";
+import { cloneElement, isValidElement, useEffect, useSyncExternalStore } from "react";
 import * as jsxRuntimeNs from "react/jsx-runtime";
 import { agyHostUsageMetaRpc } from "../shared/contracts";
 import {
   findHostAgyUsagePropMatch,
+  findSidebarUsageRemountChildIndex,
   isSafeUsageWrapperTarget,
   isSidebarUsageItemButtonProps,
   patchHostAgyUsageProps,
@@ -34,10 +35,12 @@ interface PatchedRuntimeState {
   origJsxs: JsxFn;
   wrappedJsx: JsxFn;
   wrappedJsxs: JsxFn;
+  mountKey: string;
   handlers: Set<HostUsageHandler>;
 }
 
-const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v2");
+const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v3");
+const MOUNT_SEQ_KEY = Symbol.for("antigravitly.hostUsagePatch.mountSeq");
 const EMPTY_META: HostUsageMeta = { hostAgyEmail: null, accountOrder: [] };
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000] as const;
 const ON_DEMAND_REFRESH_COOLDOWN_MS = 5_000;
@@ -172,6 +175,10 @@ export function installHostUsageJsxPatch(
     const origJsx = runtime.jsx;
     const origJsxs = runtime.jsxs;
     const handlers = new Set<HostUsageHandler>();
+    const nextSeq =
+      (typeof runtime[MOUNT_SEQ_KEY] === "number" ? (runtime[MOUNT_SEQ_KEY] as number) : 0) + 1;
+    runtime[MOUNT_SEQ_KEY] = nextSeq;
+    const mountKey = `antigravitly-usage-entry-${nextSeq}`;
 
     function AntigravitlyHostUsageWrapper(rawProps: Record<string, unknown>) {
       const {
@@ -216,6 +223,17 @@ export function installHostUsageJsxPatch(
           if (isSidebarUsageItemButtonProps(props)) {
             return orig(type, patchSidebarUsageItemProps(props), key);
           }
+          // Remount UsageSidebarItem once per plugin load on Desktop SidebarFooter and Mobile
+          // PhoneListTopView so pre-plugin React Compiler caches never keep stale percentage rows.
+          const remountIdx = findSidebarUsageRemountChildIndex(props);
+          if (remountIdx !== null && Array.isArray(props.children)) {
+            const target = props.children[remountIdx];
+            if (isValidElement(target) && target.key !== mountKey) {
+              const nextChildren = [...props.children];
+              nextChildren[remountIdx] = cloneElement(target, { key: mountKey });
+              return orig(type, { ...props, children: nextChildren }, key);
+            }
+          }
           if (
             type !== AntigravitlyHostUsageWrapper &&
             isSafeUsageWrapperTarget(type, props) &&
@@ -240,6 +258,7 @@ export function installHostUsageJsxPatch(
       origJsxs,
       wrappedJsx,
       wrappedJsxs,
+      mountKey,
       handlers,
     };
 
