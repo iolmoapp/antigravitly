@@ -22,6 +22,7 @@ import {
   type AccountSummary,
   type QuotaDisplayMode,
 } from "../shared/contracts";
+import { broadcastAccountSelection } from "./composer";
 import {
   ActionButton,
   CalloutBanner,
@@ -335,6 +336,12 @@ export function AccountCard({
   const setDefaultMutation = useMutation({
     mutationFn: () => setDefault({ id: account.id }),
     onSuccess: () => {
+      broadcastAccountSelection({
+        kind: "gemini-web",
+        provider: "antigravitly",
+        accountId: account.id,
+        context: "default",
+      });
       toast.show(`${account.label} is now the default Gemini account.`, {
         variant: "success",
       });
@@ -441,6 +448,12 @@ export function AccountCard({
   const agySetActiveMut = useMutation({
     mutationFn: () => setActiveAgy({ accountId: account.id }),
     onSuccess: () => {
+      broadcastAccountSelection({
+        kind: "antigravity",
+        provider: "antigravity",
+        accountId: account.id,
+        context: "default",
+      });
       toast.show(`${account.label} is now active for new Antigravity sessions.`, {
         variant: "success",
       });

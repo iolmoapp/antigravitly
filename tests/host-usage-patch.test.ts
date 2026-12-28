@@ -15,6 +15,7 @@ import { agyHostUsageMetaRpc } from "../shared/contracts";
 import {
   extractEmailOnlyLabel,
   findHostAgyUsagePropMatch,
+  isSafeUsageWrapperTarget,
   patchHostAgyUsageProps,
   propsHaveUnlabeledHostAgy,
 } from "../shared/host-usage";
@@ -291,6 +292,91 @@ describe("Host Antigravity usage card email labeling & Antigravitly ordering", (
     await vi.advanceTimersByTimeAsync(60_000);
     expect(calls).toBe(3);
     cleanup();
+  });
+
+  it("never wraps native ScrollView, FlatList, DraggableList, forwardRef, or ref-bearing elements inside Gesture Handler", () => {
+    const hostAgy = {
+      id: "antigravity:host",
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      account: {},
+      report: { status: "available", windows: [] },
+    };
+    const agyExtra = {
+      id: "antigravitly-agy-accounts:info",
+      sourceId: "antigravitly-agy-accounts",
+      sourceLabel: "Antigravity",
+      account: { label: "info.adsvantedge@gmail.com" },
+      report: { status: "available", windows: [] },
+    };
+    const reports = [hostAgy, agyExtra];
+
+    // 1. DraggableList / FlatList / VirtualizedList `data` and CellRenderer `item` are ignored.
+    expect(findHostAgyUsagePropMatch({ data: reports, testID: "usage-list" })).toBeNull();
+    expect(findHostAgyUsagePropMatch({ item: hostAgy, index: 0 })).toBeNull();
+
+    // 2. Class components (RN.ScrollView / RN.FlatList), forwardRef (RNGH.ScrollView / RNGH.FlatList),
+    //    ref-carrying elements, and list/scroll/gesture props are never wrapped even if `reports`/`entry` exist.
+    class FakeScrollView {
+      static prototypeIsComponent = true;
+    }
+    (FakeScrollView.prototype as { isReactComponent?: object }).isReactComponent = {};
+    const FakeRngScrollView = { $$typeof: Symbol.for("react.forward_ref"), render: () => null };
+    const FakeMemoFn = { $$typeof: Symbol.for("react.memo"), type: () => null };
+    const FakeMemoForwardRef = { $$typeof: Symbol.for("react.memo"), type: FakeRngScrollView };
+    const PlainUsageList = () => null;
+
+    expect(isSafeUsageWrapperTarget(FakeScrollView, { reports })).toBe(false);
+    expect(isSafeUsageWrapperTarget(FakeRngScrollView, { reports })).toBe(false);
+    expect(isSafeUsageWrapperTarget(FakeMemoForwardRef, { reports })).toBe(false);
+    expect(isSafeUsageWrapperTarget("RCTScrollView", { reports })).toBe(false);
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { reports, ref: { current: null } })).toBe(false);
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { reports, onScroll: () => {} })).toBe(false);
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { reports, renderItem: () => null })).toBe(false);
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { reports, collapsable: false })).toBe(false);
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { entry: hostAgy, onLayout: () => {} })).toBe(false);
+
+    // Plain function and React.memo(fn) Usage components remain eligible.
+    expect(isSafeUsageWrapperTarget(PlainUsageList, { serverId: "srv_1", reports })).toBe(true);
+    expect(isSafeUsageWrapperTarget(FakeMemoFn, { serverId: "srv_1", entry: hostAgy })).toBe(true);
+
+    // 3. End-to-end jsx-runtime check: RNGH createNativeWrapper(RN.ScrollView) passes through unwrapped!
+    const baseJsx = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => ({
+      type,
+      props,
+      key,
+    }));
+    const fakeRuntime = { jsx: baseJsx, jsxs: baseJsx };
+    const cleanup = installHostUsageJsxPatch(
+      { getServerId: () => "srv_1", requestRefresh: () => {} },
+      fakeRuntime,
+    );
+    expect(cleanup).not.toBeNull();
+    try {
+      const scrollEl = fakeRuntime.jsx(FakeScrollView, {
+        data: reports,
+        reports,
+        ref: { current: null },
+        scrollEnabled: false,
+      }) as { type: unknown };
+      expect(scrollEl.type).toBe(FakeScrollView);
+
+      const rnghScrollEl = fakeRuntime.jsx(FakeRngScrollView, {
+        data: reports,
+        reports,
+        renderItem: () => null,
+      }) as { type: unknown };
+      expect(rnghScrollEl.type).toBe(FakeRngScrollView);
+
+      // While Paseo's UsageList (plain function receiving `reports`) still wraps cleanly.
+      const listEl = fakeRuntime.jsx(PlainUsageList, {
+        serverId: "srv_1",
+        reports,
+      }) as { type: unknown };
+      expect(listEl.type).not.toBe(PlainUsageList);
+    } finally {
+      cleanup!();
+    }
   });
 
   it("updates per-server and fallback snapshots via setHostUsageMeta", () => {

@@ -11,6 +11,7 @@ import type {
   AntigravityUsageSummary,
 } from "../shared/contracts";
 import { googleEmailsMatch } from "../shared/email";
+import { extractAccountIdFromSessionSymlinkTarget } from "../shared/session-account";
 import { AntigravitlyError } from "./errors";
 import { ensurePrivateDir, type SettingsStore } from "./settings";
 
@@ -1437,6 +1438,20 @@ child.on("exit", (code, signal) => {
     return join(dataRoot, "agy-sessions", safeAgentId, "gemini");
   }
 
+  /**
+   * Detects which isolated account an open Antigravity session is bound to by inspecting
+   * its `agy-sessions/<agentId>/gemini/antigravity-cli` symlink target on disk.
+   */
+  async function detectSessionGeminiAccountId(agentId: string): Promise<string | null> {
+    const cliLink = join(mergedSessionGeminiDirPath(agentId), "antigravity-cli");
+    try {
+      const target = await readlink(cliLink);
+      return extractAccountIdFromSessionSymlinkTarget(target);
+    } catch {
+      return null;
+    }
+  }
+
   async function cleanupSessionGeminiDir(agentId: string): Promise<void> {
     const safeAgentId = agentId.replace(/[^a-zA-Z0-9._-]/g, "_");
     await rm(join(dataRoot, "agy-sessions", safeAgentId), {
@@ -1496,6 +1511,7 @@ child.on("exit", (code, signal) => {
     prepareSessionGeminiDir,
     ensureAgyWrapLauncher,
     mergedSessionGeminiDirPath,
+    detectSessionGeminiAccountId,
     cleanupSessionGeminiDir,
     isolatedHomeForAccount,
     close,

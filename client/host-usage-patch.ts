@@ -4,6 +4,7 @@ import * as jsxRuntimeNs from "react/jsx-runtime";
 import { agyHostUsageMetaRpc } from "../shared/contracts";
 import {
   findHostAgyUsagePropMatch,
+  isSafeUsageWrapperTarget,
   patchHostAgyUsageProps,
   propsHaveUnlabeledHostAgy,
 } from "../shared/host-usage";
@@ -171,8 +172,15 @@ export function installHostUsageJsxPatch(
     const handlers = new Set<HostUsageHandler>();
 
     function AntigravitlyHostUsageWrapper(rawProps: Record<string, unknown>) {
-      const OrigType = rawProps.__antigravitlyOrigType;
-      const innerProps = rawProps.__antigravitlyProps as Record<string, unknown>;
+      const {
+        __antigravitlyOrigType: OrigType,
+        __antigravitlyProps: storedProps,
+        ...clonedProps
+      } = rawProps;
+      const baseProps = storedProps as Record<string, unknown>;
+      // Preserve props injected later via React.cloneElement (ref, style, testID, children, etc.).
+      const innerProps =
+        Object.keys(clonedProps).length > 0 ? { ...baseProps, ...clonedProps } : baseProps;
       const serverId =
         typeof innerProps.serverId === "string" && innerProps.serverId.trim()
           ? innerProps.serverId.trim()
@@ -206,7 +214,7 @@ export function installHostUsageJsxPatch(
           props &&
           typeof props === "object" &&
           type !== AntigravitlyHostUsageWrapper &&
-          (typeof type === "function" || (typeof type === "object" && type !== null)) &&
+          isSafeUsageWrapperTarget(type, props) &&
           findHostAgyUsagePropMatch(props) !== null
         ) {
           const resolvedKey = key !== undefined ? key : props.key;
