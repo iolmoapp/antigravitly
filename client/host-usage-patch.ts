@@ -5,7 +5,9 @@ import { agyHostUsageMetaRpc } from "../shared/contracts";
 import {
   findHostAgyUsagePropMatch,
   isSafeUsageWrapperTarget,
+  isSidebarUsageItemButtonProps,
   patchHostAgyUsageProps,
+  patchSidebarUsageItemProps,
   propsHaveUnlabeledHostAgy,
 } from "../shared/host-usage";
 
@@ -35,7 +37,7 @@ interface PatchedRuntimeState {
   handlers: Set<HostUsageHandler>;
 }
 
-const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v1");
+const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v2");
 const EMPTY_META: HostUsageMeta = { hostAgyEmail: null, accountOrder: [] };
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000] as const;
 const ON_DEMAND_REFRESH_COOLDOWN_MS = 5_000;
@@ -209,21 +211,24 @@ export function installHostUsageJsxPatch(
         props: Record<string, unknown>,
         key?: unknown,
       ): unknown {
-        if (
-          handlers.size > 0 &&
-          props &&
-          typeof props === "object" &&
-          type !== AntigravitlyHostUsageWrapper &&
-          isSafeUsageWrapperTarget(type, props) &&
-          findHostAgyUsagePropMatch(props) !== null
-        ) {
-          const resolvedKey = key !== undefined ? key : props.key;
-          // Nest original props under a private key so sibling jsx-runtime patches never double-wrap our wrapper.
-          return origJsx(
-            AntigravitlyHostUsageWrapper,
-            { __antigravitlyOrigType: type, __antigravitlyProps: props },
-            resolvedKey,
-          );
+        if (handlers.size > 0 && props && typeof props === "object") {
+          // Keep Paseo's sidebar Usage row as standard logo + "Usage" label (entry mode).
+          if (isSidebarUsageItemButtonProps(props)) {
+            return orig(type, patchSidebarUsageItemProps(props), key);
+          }
+          if (
+            type !== AntigravitlyHostUsageWrapper &&
+            isSafeUsageWrapperTarget(type, props) &&
+            findHostAgyUsagePropMatch(props) !== null
+          ) {
+            const resolvedKey = key !== undefined ? key : props.key;
+            // Nest original props under a private key so sibling jsx-runtime patches never double-wrap our wrapper.
+            return origJsx(
+              AntigravitlyHostUsageWrapper,
+              { __antigravitlyOrigType: type, __antigravitlyProps: props },
+              resolvedKey,
+            );
+          }
         }
         return orig(type, props, key);
       };

@@ -16,8 +16,11 @@ import {
   extractEmailOnlyLabel,
   findHostAgyUsagePropMatch,
   isSafeUsageWrapperTarget,
+  isSidebarUsageItemButtonProps,
   patchHostAgyUsageProps,
+  patchSidebarUsageItemProps,
   propsHaveUnlabeledHostAgy,
+  SIDEBAR_USAGE_ENTRY_STATE,
 } from "../shared/host-usage";
 
 afterEach(() => {
@@ -374,6 +377,66 @@ describe("Host Antigravity usage card email labeling & Antigravitly ordering", (
         reports,
       }) as { type: unknown };
       expect(listEl.type).not.toBe(PlainUsageList);
+    } finally {
+      cleanup!();
+    }
+  });
+
+  it("forces Paseo sidebar UsageItemButton into entry mode (standard logo + Usage label) without wrapping the component", () => {
+    const onPress = vi.fn();
+    const summaryProps = {
+      label: "Usage",
+      errorLabel: "Refresh failed",
+      typographyKey: "14:",
+      onPress,
+      state: {
+        kind: "summary",
+        complete: true,
+        sources: [{ key: "antigravity:host", values: [{ valueText: "100%" }] }],
+      },
+    };
+    const loadingProps = { ...summaryProps, state: { kind: "loading" } };
+    const entryProps = { ...summaryProps, state: { kind: "entry" } };
+
+    expect(isSidebarUsageItemButtonProps(summaryProps)).toBe(true);
+    expect(isSidebarUsageItemButtonProps(loadingProps)).toBe(true);
+    expect(isSidebarUsageItemButtonProps(entryProps)).toBe(true);
+    expect(isSidebarUsageItemButtonProps({ label: "Usage", onPress })).toBe(false);
+
+    const patchedSummary = patchSidebarUsageItemProps(summaryProps);
+    expect(patchedSummary.state).toBe(SIDEBAR_USAGE_ENTRY_STATE);
+    expect(patchedSummary.label).toBe("Usage");
+    expect(patchedSummary.onPress).toBe(onPress);
+
+    const patchedLoading = patchSidebarUsageItemProps(loadingProps);
+    expect(patchedLoading.state).toBe(SIDEBAR_USAGE_ENTRY_STATE);
+
+    // Already in entry mode -> preserves exact referential identity.
+    expect(patchSidebarUsageItemProps(entryProps)).toBe(entryProps);
+
+    // End-to-end jsx-runtime check: keeps exact UsageItemButton React.memo identity while forcing entry state.
+    const baseJsx = vi.fn((type: unknown, props: Record<string, unknown>, key?: unknown) => ({
+      type,
+      props,
+      key,
+    }));
+    const fakeRuntime = { jsx: baseJsx, jsxs: baseJsx };
+    const cleanup = installHostUsageJsxPatch(
+      { getServerId: () => "srv_1", requestRefresh: () => {} },
+      fakeRuntime,
+    );
+    expect(cleanup).not.toBeNull();
+    try {
+      const UsageItemButton = { $$typeof: Symbol.for("react.memo"), type: () => null };
+      const el = fakeRuntime.jsx(UsageItemButton, summaryProps, "usage-row") as {
+        type: unknown;
+        props: Record<string, unknown>;
+        key: unknown;
+      };
+      expect(el.type).toBe(UsageItemButton);
+      expect(el.key).toBe("usage-row");
+      expect(el.props.state).toBe(SIDEBAR_USAGE_ENTRY_STATE);
+      expect(el.props.label).toBe("Usage");
     } finally {
       cleanup!();
     }

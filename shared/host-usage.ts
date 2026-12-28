@@ -7,7 +7,39 @@ import { canonicalizeGoogleEmail } from "./email";
  *    omits `accountLabel`), and normalizing any legacy `"label (email)"` wrappers to email-only.
  * 2. Ordering all Antigravity cards first followed by all Gemini cards in exact Antigravitly
  *    account order across Usage modal, Settings > Usage, Sources menu, and Agent Usage popovers.
+ * 3. Keeping Paseo's sidebar `UsageItemButton` in its clean `{ kind: "entry" }` mode (standard
+ *    Paseo usage logo + localized "Usage" label) instead of multi-account percentage rows.
  */
+
+export const SIDEBAR_USAGE_ENTRY_STATE = Object.freeze({ kind: "entry" } as const);
+
+/**
+ * Matches Paseo's `UsageItemButton` props rendered by `UsageSidebarItem` in the desktop sidebar
+ * footer and mobile top sidebar strip.
+ */
+export function isSidebarUsageItemButtonProps(props: Record<string, unknown>): boolean {
+  if (typeof props.label !== "string" || props.label.trim().length === 0) return false;
+  if (typeof props.errorLabel !== "string") return false;
+  if (typeof props.typographyKey !== "string") return false;
+  if (typeof props.onPress !== "function") return false;
+  const state = props.state;
+  if (!state || typeof state !== "object" || Array.isArray(state)) return false;
+  const kind = (state as { kind?: unknown }).kind;
+  return kind === "summary" || kind === "loading" || kind === "entry";
+}
+
+/**
+ * Forces Paseo's sidebar `UsageItemButton` into `{ kind: "entry" }` so it renders the standard
+ * Paseo usage logo + localized "Usage" label instead of pinned quota percentages.
+ */
+export function patchSidebarUsageItemProps(
+  props: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isSidebarUsageItemButtonProps(props)) return props;
+  const state = props.state as { kind?: unknown };
+  if (state.kind === "entry") return props;
+  return { ...props, state: SIDEBAR_USAGE_ENTRY_STATE };
+}
 
 const SINGLE_REPORT_KEYS = [
   "report",
