@@ -20,6 +20,7 @@ import {
   setDefaultAccountRpc,
   updateAccountRpc,
   type AccountSummary,
+  type HostPlatform,
   type QuotaDisplayMode,
 } from "../shared/contracts";
 import { broadcastAccountSelection } from "./composer";
@@ -37,8 +38,10 @@ interface AccountCardProps {
   account: AccountSummary;
   theme: PluginTheme;
   compact: boolean;
+  hostPlatform: HostPlatform;
   quotaDisplayMode: QuotaDisplayMode;
   agyAvailable: boolean;
+  agyChecking?: boolean;
   onRequestInstallAgy: () => void;
   onChanged: () => void;
 }
@@ -140,8 +143,10 @@ export function AccountCard({
   account,
   theme,
   compact,
+  hostPlatform,
   quotaDisplayMode,
   agyAvailable,
+  agyChecking = false,
   onRequestInstallAgy,
   onChanged,
 }: AccountCardProps) {
@@ -248,6 +253,21 @@ export function AccountCard({
       }
       if (res.needsBrowserLogin && res.loginUrl) {
         setCardError("");
+        const canPollLocalBrowser =
+          account.source.kind === "browser" &&
+          res.browserAutoExtractSupported !== false &&
+          (hostPlatform === "darwin" || hostPlatform === "linux");
+        if (!canPollLocalBrowser) {
+          setBrowserLoginState(null);
+          setShowCurlReconnect(true);
+          toast.show(
+            res.reason ||
+              "Paste fresh Copy as cURL cookies below or use One-Click Sync from a connected host above.",
+            { variant: "info" },
+          );
+          onChanged();
+          return;
+        }
         if (!res.launchedBrowser) {
           void openExternalUrl(res.loginUrl);
         }
@@ -672,19 +692,25 @@ export function AccountCard({
                   : ""}
             </Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
-              {!agyAvailable
-                ? "agy CLI not installed"
-                : agyConnected
-                  ? agyUsageQuery.isFetching
-                    ? "Checking..."
-                    : agyUsageQuery.data
-                      ? `Checked ${formatRelativeTime(agyUsageQuery.data.checkedAt)}`
-                      : ""
-                  : "Not connected"}
+              {agyChecking
+                ? "Checking agy CLI..."
+                : !agyAvailable
+                  ? "agy CLI not installed"
+                  : agyConnected
+                    ? agyUsageQuery.isFetching
+                      ? "Checking..."
+                      : agyUsageQuery.data
+                        ? `Checked ${formatRelativeTime(agyUsageQuery.data.checkedAt)}`
+                        : ""
+                    : "Not connected"}
             </Text>
           </View>
 
-          {!agyAvailable ? (
+          {agyChecking ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+              Checking Antigravity CLI availability on host...
+            </Text>
+          ) : !agyAvailable ? (
             <View style={{ gap: 8 }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 18 }}>
                 Antigravity CLI (agy) is required to sign in and track Antigravity quotas for{" "}

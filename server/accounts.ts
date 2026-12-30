@@ -254,6 +254,7 @@ export interface ReconnectAccountResult {
   account: AccountSummary;
   reconnected: boolean;
   needsBrowserLogin: boolean;
+  browserAutoExtractSupported?: boolean;
   loginUrl: string | null;
   launchedBrowser: boolean;
   reason: string | null;
@@ -1301,9 +1302,12 @@ export function createAccountManager(
         );
       }
 
-      if (record.source.kind !== "browser") {
-        // For cURL accounts, try refreshing existing saved cookies (with RotateCookies) first;
-        // if that fails, hand back the browser sign-in URL so the user can grab fresh cookies.
+      const browserCanAutoExtract =
+        record.source.kind === "browser" && resolveGemBrowserArg(record.source.browser) !== null;
+
+      if (record.source.kind !== "browser" || !browserCanAutoExtract) {
+        // For cURL accounts OR browser accounts copied onto a host without Chromium cookie
+        // extraction (e.g. Android / Windows), rotate & resync saved cookies first.
         if (record.sessionDir) {
           const sessionPath = join(accountsRoot, id, record.sessionDir);
           busyAccounts.add(id);
@@ -1340,6 +1344,10 @@ export function createAccountManager(
             const hydratedModels = hydrateModelsFromSessionState(state);
             const updated: SavedAccount = {
               ...record,
+              source:
+                record.source.kind === "browser" && !browserCanAutoExtract
+                  ? { kind: "curl", slot: state.authuser }
+                  : record.source,
               health: "connected",
               availableModels: hydratedModels,
               defaultModelId: pickDefaultModelId(hydratedModels, record.defaultModelId),
@@ -1355,15 +1363,17 @@ export function createAccountManager(
               account: toSummary(updated, defaultAccountId),
               reconnected: true,
               needsBrowserLogin: false,
+              browserAutoExtractSupported: false,
               loginUrl: null,
               launchedBrowser: false,
               reason: null,
             };
           } catch (error) {
-            const diag = toPublicDiagnostic(
-              error,
-              "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.",
-            );
+            const fallbackMsg =
+              record.source.kind === "browser" && !browserCanAutoExtract
+                ? "This host cannot extract desktop browser cookies directly. Import fresh sessions from a connected desktop host above, or paste Copy as cURL cookies below."
+                : "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.";
+            const diag = toPublicDiagnostic(error, fallbackMsg);
             const nextHealth = diag.code === "SESSION_EXPIRED" ? "expired" : "error";
             const updatedRecord: SavedAccount = {
               ...record,
@@ -1385,9 +1395,13 @@ export function createAccountManager(
               account: toSummary(updatedRecord, defaultAccountId),
               reconnected: false,
               needsBrowserLogin: true,
+              browserAutoExtractSupported: false,
               loginUrl,
               launchedBrowser: false,
-              reason: diag.message,
+              reason:
+                record.source.kind === "browser" && !browserCanAutoExtract
+                  ? fallbackMsg
+                  : diag.message,
             };
           } finally {
             activities.delete(id);
@@ -1401,10 +1415,13 @@ export function createAccountManager(
           account: toSummary(record, defaultAccountId),
           reconnected: false,
           needsBrowserLogin: true,
+          browserAutoExtractSupported: false,
           loginUrl,
           launchedBrowser: false,
           reason:
-            "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.",
+            record.source.kind === "browser" && !browserCanAutoExtract
+              ? "This host cannot extract desktop browser cookies directly. Import fresh sessions from a connected desktop host above, or paste Copy as cURL cookies below."
+              : "This account was imported via Copy as cURL. Sign in at gemini.google.com and paste fresh cookies.",
         };
       }
 
@@ -1863,6 +1880,189 @@ export function createAccountManager(
       } finally {
         clearTimeout(timer);
       }
+    },
+
+    async upsertStandaloneAgyAccount(input: {
+      email: string;
+      label?: string;
+    }): Promise<AccountSummary> {
+      const normalizedEmail = input.email.trim().toLowerCase();
+      const existingRecords = await readAllRecords();
+      const existing = existingRecords.find((r) => googleEmailsMatch(r.email, normalizedEmail));
+      if (existing) {
+        if (input.label?.trim() && input.label.trim() !== existing.label) {
+          const updated = { ...existing, label: input.label.trim() };
+          await writeAccountRecord(updated);
+          notifyChange();
+          const all = await readAllRecords();
+          return toSummary(updated, await resolveEffectiveDefaultAccountId(all));
+        }
+        return toSummary(existing, await resolveEffectiveDefaultAccountId(existingRecords));
+      }
+
+      const id = randomUUID();
+      const saved: SavedAccount = {
+        id,
+        label: input.label?.trim() || defaultAccountLabel(normalizedEmail),
+        email: normalizedEmail,
+        source: { kind: "curl", slot: "0" },
+        health: "disconnected",
+        defaultModelId: FALLBACK_MODELS[0]!.id,
+        availableModels: [...FALLBACK_MODELS],
+        lastSyncedAt: null,
+        lastError: null,
+      };
+      await writeAccountRecord(saved);
+      const settings = await settingsStore.read();
+      if (!settings.defaultAccountId) {
+        await settingsStore.update({ defaultAccountId: id });
+      }
+      notifyChange();
+      const all = await readAllRecords();
+      return toSummary(saved, await resolveEffectiveDefaultAccountId(all));
+    },
+
+    async exportPortableWebData(options: { refreshBeforeExport?: boolean } = {}): Promise<
+      Array<{
+        record: SavedAccount;
+        cookie: string | null;
+        sessionStateJson: string | null;
+        isDefault: boolean;
+      }>
+    > {
+      let records = await readAllRecords();
+      if (options.refreshBeforeExport) {
+        // Re-extract fresh cookies from local desktop browsers when available so remote hosts
+        // receive newly rotated SID/SIDTS cookies ready for immediate use.
+        for (const rec of records) {
+          if (rec.source.kind === "browser" && resolveGemBrowserArg(rec.source.browser) !== null) {
+            await tryReconnectBrowserAccount(rec, { probeSiblingProfiles: false }).catch(() => {});
+          }
+        }
+        records = await readAllRecords();
+      }
+      const defaultId = await resolveEffectiveDefaultAccountId(records);
+      const out: Array<{
+        record: SavedAccount;
+        cookie: string | null;
+        sessionStateJson: string | null;
+        isDefault: boolean;
+      }> = [];
+      for (const rec of records) {
+        let cookie: string | null = null;
+        let sessionStateJson: string | null = null;
+        if (rec.sessionDir) {
+          const dir = join(accountsRoot, rec.id, rec.sessionDir);
+          cookie = await readFile(join(dir, "cookie.txt"), "utf8")
+            .then((s) => s.trim() || null)
+            .catch(() => null);
+          sessionStateJson = await readFile(join(dir, "session_state.json"), "utf8")
+            .then((s) => s.trim() || null)
+            .catch(() => null);
+        }
+        out.push({ record: rec, cookie, sessionStateJson, isDefault: rec.id === defaultId });
+      }
+      return out;
+    },
+
+    async importPortableAccount(item: {
+      id: string;
+      label: string;
+      email: string;
+      slot: string;
+      defaultModelId: string;
+      availableModels: HydratedModel[];
+      cookie: string | null;
+      sessionStateJson: string | null;
+      isDefault: boolean;
+    }): Promise<{ account: SavedAccount; webConnected: boolean }> {
+      const existingRecords = await readAllRecords();
+      const existing = existingRecords.find(
+        (r) => r.id === item.id || googleEmailsMatch(r.email, item.email),
+      );
+      const id = existing?.id ?? item.id;
+      const accountDir = join(accountsRoot, id);
+      await ensurePrivateDir(accountDir);
+
+      let nextSessionDir = existing?.sessionDir;
+      let nextHealth: SavedAccount["health"] = existing?.health ?? "disconnected";
+      let nextModels =
+        item.availableModels.length > 0
+          ? item.availableModels
+          : (existing?.availableModels ?? [...FALLBACK_MODELS]);
+      let nextSlot = item.slot;
+      let nextSyncedAt = existing?.lastSyncedAt ?? null;
+      let nextError = existing?.lastError ?? null;
+      let webConnected = false;
+
+      if (item.cookie && checkCookieHealth(item.cookie).signingOk) {
+        const newSessionDirName = `session-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const newSessionPath = join(accountDir, newSessionDirName);
+        await ensurePrivateDir(newSessionPath);
+        try {
+          // Prefer live WIZ sync on the target host; fall back to the transferred session_state.json.
+          let state: GemSessionState | null = null;
+          try {
+            state = await deps.syncGeminiSessionState({
+              cookie: item.cookie,
+              slot: item.slot,
+              signal: lifetime.signal,
+            });
+          } catch {
+            if (item.sessionStateJson) {
+              state = parseDiskGemState(readJsonSafe(item.sessionStateJson), item.slot);
+            }
+          }
+          if (state) {
+            await persistSyncedSession(newSessionPath, item.cookie, state);
+            const hydrated = hydrateModelsFromSessionState(state);
+            if (hydrated.length > 0) nextModels = hydrated;
+            nextSlot = state.authuser || item.slot;
+            nextSessionDir = newSessionDirName;
+            nextHealth = "connected";
+            nextSyncedAt = new Date().toISOString();
+            nextError = null;
+            webConnected = true;
+            if (existing?.sessionDir && existing.sessionDir !== newSessionDirName) {
+              await rm(join(accountDir, existing.sessionDir), {
+                recursive: true,
+                force: true,
+              }).catch(() => {});
+            }
+          } else {
+            await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+          }
+        } catch {
+          await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      const saved: SavedAccount = {
+        id,
+        label: item.label.trim() || existing?.label || defaultAccountLabel(item.email),
+        email: item.email.trim().toLowerCase(),
+        // Store as cookie/cURL source so remote/Android hosts rotate cookies directly instead of probing Chrome.
+        source: { kind: "curl", slot: nextSlot },
+        health: nextHealth,
+        defaultModelId: pickDefaultModelId(nextModels, item.defaultModelId || existing?.defaultModelId),
+        availableModels: nextModels,
+        lastSyncedAt: nextSyncedAt,
+        lastError: nextError,
+        ...(nextSessionDir ? { sessionDir: nextSessionDir } : {}),
+      };
+
+      await writeAccountRecord(saved);
+      usageCache.delete(id);
+      if (item.isDefault) {
+        await settingsStore.update({ defaultAccountId: id });
+      } else {
+        const settings = await settingsStore.read();
+        if (!settings.defaultAccountId && webConnected) {
+          await settingsStore.update({ defaultAccountId: id });
+        }
+      }
+      notifyChange();
+      return { account: saved, webConnected };
     },
 
     autoRecoverBrowserAccount,

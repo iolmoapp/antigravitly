@@ -1,14 +1,19 @@
-import { homedir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { homedir, hostname as osHostname } from "node:os";
 import { delimiter, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   agyCancelLoginRpc,
+  agyCancelStandaloneLoginRpc,
   agyCompleteLoginRpc,
+  agyCompleteStandaloneLoginRpc,
   agyDisconnectRpc,
   agyHostUsageMetaRpc,
   agyRefreshLoginRpc,
   agySetActiveAccountRpc,
   agyStartLoginRpc,
+  agyStartStandaloneLoginRpc,
   agySyncAccountSwitchRpc,
   agyUsageRpc,
   clearSessionHistoryRpc,
@@ -16,6 +21,7 @@ import {
   disconnectAccountRpc,
   ensureDepsRpc,
   envStatusRpc,
+  exportPortableAccountsRpc,
   gatewayRestartRpc,
   gatewayRevealKeyRpc,
   gatewaySelectAccountRpc,
@@ -24,7 +30,9 @@ import {
   gatewayStopRpc,
   getAccountUsageRpc,
   getProfileScanRpc,
+  hostIdentityRpc,
   importCurlAccountRpc,
+  importPortableAccountsRpc,
   inspectCurlRpc,
   listAccountsRpc,
   listBrowsersRpc,
@@ -44,6 +52,7 @@ import {
   updateToolsRpc,
   type AccountSummary,
   type HarnessId,
+  type PortableAccount,
 } from "./shared/contracts";
 import { isGeminiWebHarnessModel } from "./shared/models";
 import {
@@ -981,6 +990,163 @@ export default function contribute(server: PluginServerContext) {
     return { accepted: true as const };
   });
 
+  server.handle(agyStartStandaloneLoginRpc, () => antigravity.startStandaloneLogin());
+
+  server.handle(agyCompleteStandaloneLoginRpc, async ({ sessionId, codeOrUrl, label }, { paseo }) => {
+    const res = await antigravity.completeStandaloneLogin(sessionId, codeOrUrl, async (email) => {
+      const acc = await accounts.upsertStandaloneAgyAccount({ email, label });
+      return acc.id;
+    });
+    const account = await requireAccountById(res.accountId);
+    const hydrated = await hydrateAccountWithAgy(account);
+    void paseo.providers.refresh({ providers: ["antigravity"] }).catch(() => {});
+    return {
+      account: hydrated,
+      signedInEmail: res.signedInEmail,
+      usage: res.usage,
+    };
+  });
+
+  server.handle(agyCancelStandaloneLoginRpc, async ({ sessionId }) => {
+    await antigravity.cancelStandaloneLogin(sessionId);
+    return { accepted: true as const };
+  });
+
+  function resolveHostIdentityMeta(): { serverId: string; hostname: string } {
+    const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+    let serverId = "local-host";
+    try {
+      const rawId = readFileSync(join(paseoHome, "server-id"), "utf8").trim();
+      if (rawId) serverId = rawId;
+    } catch {
+      // Fall back to default serverId.
+    }
+    let hostLabel = "";
+    try {
+      hostLabel = readFileSync(join(paseoHome, "host-name.txt"), "utf8").trim();
+    } catch {
+      // No custom host-name.txt.
+    }
+    if (!hostLabel) {
+      const rawHost = process.env.PASEO_HOST_NAME?.trim() || osHostname().trim().replace(/\.local$/i, "");
+      const looksLikeIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(rawHost) || rawHost.includes(":");
+      if (process.platform === "darwin" && (!rawHost || looksLikeIp)) {
+        try {
+          const pretty = execFileSync("scutil", ["--get", "ComputerName"], {
+            encoding: "utf8",
+            timeout: 1_500,
+            stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
+          if (pretty) hostLabel = pretty;
+        } catch {
+          // Fall back to rawHost below.
+        }
+      }
+      if (!hostLabel) hostLabel = rawHost || serverId;
+    }
+    return { serverId, hostname: hostLabel };
+  }
+
+  server.handle(hostIdentityRpc, async () => {
+    const { serverId, hostname } = resolveHostIdentityMeta();
+    const { accounts: list } = await accounts.list();
+    const hydrated = await Promise.all(list.map(hydrateAccountWithAgy));
+    return {
+      serverId,
+      hostname,
+      platform: normalizeHostPlatform(process.platform),
+      connectedWebCount: hydrated.filter((a) => a.connected).length,
+      connectedAgyCount: hydrated.filter((a) => a.antigravity?.connected).length,
+      totalAccountCount: hydrated.length,
+    };
+  });
+
+  server.handle(exportPortableAccountsRpc, async ({ refreshBeforeExport }) => {
+    const { hostname } = resolveHostIdentityMeta();
+    const [exportedWeb, settings] = await Promise.all([
+      accounts.exportPortableWebData({ refreshBeforeExport: refreshBeforeExport !== false }),
+      settingsStore.read(),
+    ]);
+    const portable: PortableAccount[] = [];
+    for (const item of exportedWeb) {
+      const tokens = await antigravity.exportAccountTokens(item.record.id);
+      portable.push({
+        id: item.record.id,
+        label: item.record.label,
+        email: item.record.email,
+        slot: item.record.source.slot,
+        defaultModelId: item.record.defaultModelId,
+        availableModels: item.record.availableModels,
+        cookie: item.cookie,
+        sessionStateJson: item.sessionStateJson,
+        agyOAuthTokenBase64: tokens.agyOAuthTokenBase64,
+        agyOAuthUnifiedBase64: tokens.agyOAuthUnifiedBase64,
+        agyUnifiedSessionBase64: tokens.agyUnifiedSessionBase64,
+        isDefault: item.isDefault,
+        isActiveForAgy:
+          settings.activeAgyAccountId === item.record.id ||
+          (settings.activeAgyAccountId === null && item.isDefault),
+      });
+    }
+    return { sourceHostname: hostname, accounts: portable };
+  });
+
+  server.handle(importPortableAccountsRpc, async ({ accounts: incoming }, { paseo }) => {
+    let webConnectedCount = 0;
+    let agyConnectedCount = 0;
+    let activeAgyId: string | null = null;
+
+    for (const item of incoming) {
+      const { account, webConnected } = await accounts.importPortableAccount({
+        id: item.id,
+        label: item.label,
+        email: item.email,
+        slot: item.slot,
+        defaultModelId: item.defaultModelId,
+        availableModels: item.availableModels,
+        cookie: item.cookie,
+        sessionStateJson: item.sessionStateJson,
+        isDefault: item.isDefault,
+      });
+      if (webConnected) webConnectedCount += 1;
+      const agyImported = await antigravity.importAccountTokens(account.id, account.email, {
+        agyOAuthTokenBase64: item.agyOAuthTokenBase64,
+        agyOAuthUnifiedBase64: item.agyOAuthUnifiedBase64,
+        agyUnifiedSessionBase64: item.agyUnifiedSessionBase64,
+      });
+      if (agyImported) {
+        agyConnectedCount += 1;
+        if (item.isActiveForAgy || !activeAgyId) {
+          activeAgyId = account.id;
+        }
+      }
+    }
+
+    if (activeAgyId) {
+      await antigravity.syncSystemAgyTokenIfMissing(activeAgyId, true).catch(() => {});
+    }
+
+    if (webConnectedCount > 0) {
+      const status = await gateway.getStatus().catch(() => null);
+      if (status?.running) {
+        await gateway.onActiveAccountChanged().catch(() => {});
+        await harnesses.resyncEnabledIfAuto().catch(() => {});
+      } else {
+        await ensureGatewayAutoStarted().catch(() => {});
+      }
+    }
+
+    const { accounts: all } = await accounts.list();
+    const hydrated = await Promise.all(all.map(hydrateAccountWithAgy));
+    void paseo.providers.refresh({ providers: [PROVIDER_ID, "antigravity"] }).catch(() => {});
+    return {
+      importedCount: incoming.length,
+      webConnectedCount,
+      agyConnectedCount,
+      accounts: hydrated,
+    };
+  });
+
   server.handle(agyDisconnectRpc, async ({ accountId }) => {
     await antigravity.disconnectAccount(accountId);
     return { accepted: true as const };
@@ -1004,6 +1170,7 @@ export default function contribute(server: PluginServerContext) {
       // Choosing the system-linked account resets to null so default host behavior stays untouched.
       const nextValue = link.mode === "system" ? null : accountId;
       await settingsStore.update({ activeAgyAccountId: nextValue });
+      await antigravity.syncSystemAgyTokenIfMissing(accountId, true).catch(() => {});
       return { activeAgyAccountId: nextValue };
     }
     await settingsStore.update({ activeAgyAccountId: null });

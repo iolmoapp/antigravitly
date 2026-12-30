@@ -1,4 +1,5 @@
-import { access, chmod, copyFile, cp, lstat, mkdir, readdir, readFile, readlink, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, chmod, copyFile, cp, lstat, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, posix, win32 } from "node:path";
@@ -15,7 +16,7 @@ import { extractAccountIdFromSessionSymlinkTarget } from "../shared/session-acco
 import { AntigravitlyError } from "./errors";
 import { ensurePrivateDir, type SettingsStore } from "./settings";
 
-const AUTH_URL_REGEX = /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\S+/;
+const AUTH_URL_REGEX = /https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\S+/;
 const SIGNED_IN_REGEX = /Signed in as\s+([^\s(]+)/i;
 
 function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
@@ -424,6 +425,7 @@ export function createAntigravityManager(
   const accountsRoot = join(dataRoot, "accounts");
   const systemEmailMetaPath = join(dataRoot, ".antigravitly-system-agy-email.json");
   const pendingLogins = new Map<string, PendingOAuthLogin>();
+  const pendingStandaloneLogins = new Map<string, PendingOAuthLogin>();
   const usageCache = new Map<string, { value: AntigravityUsageSummary; expiresAt: number }>();
   const usageInFlight = new Map<string, Promise<AntigravityUsageSummary>>();
   let systemStatusCache: { email: string | null; expiresAt: number } | null = null;
@@ -904,10 +906,13 @@ export function createAntigravityManager(
         if (resolved) return;
         resolved = true;
         clearTimeout(startTimer);
+        const detail = `${stderr}\n${stdout}`.trim().slice(0, 220);
         reject(
           new AntigravitlyError(
             "UPSTREAM_ERROR",
-            "Antigravity login exited before producing a Google sign-in URL.",
+            detail
+              ? `Antigravity login exited before producing a Google sign-in URL: ${detail}`
+              : "Antigravity login exited before producing a Google sign-in URL.",
           ),
         );
       });
@@ -963,9 +968,12 @@ export function createAntigravityManager(
     }
 
     if (result.exitCode !== 0) {
+      const detail = `${result.stderr}\n${result.stdout}`.trim().slice(0, 220);
       throw new AntigravitlyError(
         "SESSION_EXPIRED",
-        "Antigravity rejected the authorization code or callback URL. Start sign-in again and paste the full callback URL.",
+        detail
+          ? `Antigravity rejected the authorization code or callback URL (${detail}). Start sign-in again and paste the full callback URL.`
+          : "Antigravity rejected the authorization code or callback URL. Start sign-in again and paste the full callback URL.",
       );
     }
 
@@ -987,6 +995,7 @@ export function createAntigravityManager(
     }
 
     await ensureSharedLinks(pending.isolatedHome).catch(() => {});
+    await syncSystemAgyTokenIfMissing(accountId).catch(() => {});
     usageCache.delete(accountId);
     const usage = await getUsage(
       { id: accountId, email: pending.expectedEmail },
@@ -994,6 +1003,316 @@ export function createAntigravityManager(
     ).catch(() => null);
 
     return { signedInEmail, usage };
+  }
+
+  async function cancelStandaloneLogin(sessionId: string): Promise<void> {
+    const existing = pendingStandaloneLogins.get(sessionId);
+    if (!existing) return;
+    clearTimeout(existing.timeout);
+    pendingStandaloneLogins.delete(sessionId);
+    await terminateProcess(existing.child).catch(() => {});
+    await rm(existing.isolatedHome, { recursive: true, force: true }).catch(() => {});
+  }
+
+  async function startStandaloneLogin(): Promise<{ sessionId: string; authUrl: string }> {
+    const bin = await resolveAgyBinary();
+    if (!bin) {
+      throw new AntigravitlyError(
+        "AGY_NOT_INSTALLED",
+        "Antigravity CLI (agy) is not installed. Review and approve installing agy in Runtime & CLI Health before starting sign-in.",
+      );
+    }
+
+    const sessionId = randomUUID();
+    const stagingHome = join(dataRoot, "agy-login-staging", sessionId);
+    await ensurePrivateDir(stagingHome);
+
+    const child = spawnProcess(bin, ["--no-server", "login", "--no-browser"], {
+      cwd: stagingHome,
+      env: buildAgyEnv(stagingHome),
+      stdio: "pipe",
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    const done = new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
+      (resolve) => {
+        child.on("close", (code) => resolve({ exitCode: code, stdout, stderr }));
+        child.on("error", (err) => {
+          stderr += `\n${err.message}`;
+          resolve({ exitCode: 1, stdout, stderr });
+        });
+      },
+    );
+
+    const authUrl = await new Promise<string>((resolve, reject) => {
+      let resolved = false;
+      const startTimer = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
+        void terminateProcess(child).catch(() => {});
+        void rm(stagingHome, { recursive: true, force: true }).catch(() => {});
+        reject(
+          new AntigravitlyError(
+            "TIMEOUT",
+            "Timed out waiting for Antigravity CLI to generate a Google sign-in URL.",
+          ),
+        );
+      }, 15_000);
+
+      const checkOutput = () => {
+        if (resolved) return;
+        const match = AUTH_URL_REGEX.exec(`${stdout}\n${stderr}`);
+        if (match) {
+          resolved = true;
+          clearTimeout(startTimer);
+          resolve(match[0]);
+        }
+      };
+
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+        checkOutput();
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+        checkOutput();
+      });
+
+      child.on("close", () => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(startTimer);
+        void rm(stagingHome, { recursive: true, force: true }).catch(() => {});
+        const detail = `${stderr}\n${stdout}`.trim().slice(0, 220);
+        reject(
+          new AntigravitlyError(
+            "UPSTREAM_ERROR",
+            detail
+              ? `Antigravity login exited before producing a Google sign-in URL: ${detail}`
+              : "Antigravity login exited before producing a Google sign-in URL.",
+          ),
+        );
+      });
+    });
+
+    const timeout = setTimeout(() => {
+      void cancelStandaloneLogin(sessionId);
+    }, 30 * 60 * 1000);
+
+    pendingStandaloneLogins.set(sessionId, {
+      accountId: sessionId,
+      expectedEmail: "",
+      isolatedHome: stagingHome,
+      authUrl,
+      child,
+      done,
+      timeout,
+    });
+
+    return { sessionId, authUrl };
+  }
+
+  async function completeStandaloneLogin(
+    sessionId: string,
+    codeOrUrl: string,
+    resolveAccountIdForEmail: (email: string) => Promise<string>,
+  ): Promise<{ accountId: string; signedInEmail: string; usage: AntigravityUsageSummary | null }> {
+    const pending = pendingStandaloneLogins.get(sessionId);
+    if (!pending) {
+      throw new AntigravitlyError(
+        "SESSION_EXPIRED",
+        "No active Antigravity sign-in session is waiting for a code. Click Start Google Sign-In again.",
+      );
+    }
+
+    clearTimeout(pending.timeout);
+    pendingStandaloneLogins.delete(sessionId);
+
+    const trimmed = codeOrUrl.trim();
+    pending.child.stdin?.on("error", () => {});
+    pending.child.stdin?.end(`${trimmed}\n`, "utf8");
+
+    const result = await Promise.race([
+      pending.done,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 30_000)),
+    ]);
+
+    if (!result) {
+      await terminateProcess(pending.child).catch(() => {});
+      await rm(pending.isolatedHome, { recursive: true, force: true }).catch(() => {});
+      throw new AntigravitlyError(
+        "TIMEOUT",
+        "Antigravity sign-in timed out while exchanging the authorization code.",
+      );
+    }
+
+    if (result.exitCode !== 0) {
+      await rm(pending.isolatedHome, { recursive: true, force: true }).catch(() => {});
+      const detail = `${result.stderr}\n${result.stdout}`.trim().slice(0, 220);
+      throw new AntigravitlyError(
+        "SESSION_EXPIRED",
+        detail
+          ? `Antigravity rejected the authorization code or callback URL (${detail}). Start sign-in again and paste the full callback URL.`
+          : "Antigravity rejected the authorization code or callback URL. Start sign-in again and paste the full callback URL.",
+      );
+    }
+
+    const bin = await resolveAgyBinary();
+    if (!bin) {
+      await rm(pending.isolatedHome, { recursive: true, force: true }).catch(() => {});
+      throw new AntigravitlyError("AGY_NOT_INSTALLED", "Antigravity CLI (agy) was not found.");
+    }
+
+    await ensureFileStorageToken(pending.isolatedHome).catch(() => {});
+    const statusRes = await runAgyCommand({
+      binaryPath: bin,
+      isolatedHome: pending.isolatedHome,
+      args: ["login", "--status"],
+      timeoutMs: 10_000,
+    }).catch(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "" }));
+    const signedInEmail = statusRes.ok
+      ? parseAgyLoginStatusEmail(`${statusRes.stdout}\n${statusRes.stderr}`)
+      : null;
+
+    if (!signedInEmail) {
+      await rm(pending.isolatedHome, { recursive: true, force: true }).catch(() => {});
+      throw new AntigravitlyError(
+        "SESSION_EXPIRED",
+        "Antigravity sign-in finished, but no authenticated Google email was found.",
+      );
+    }
+
+    const accountId = await resolveAccountIdForEmail(signedInEmail);
+    const targetHome = isolatedHomeForAccount(accountId);
+    await ensurePrivateDir(dirname(targetHome));
+    await rm(targetHome, { recursive: true, force: true }).catch(() => {});
+    await rename(pending.isolatedHome, targetHome).catch(async () => {
+      await cp(pending.isolatedHome, targetHome, { recursive: true });
+      await rm(pending.isolatedHome, { recursive: true, force: true }).catch(() => {});
+    });
+
+    await ensureFileStorageToken(targetHome).catch(() => {});
+    await writePersistedIsolatedEmail(accountId, signedInEmail);
+    await ensureSharedLinks(targetHome).catch(() => {});
+    await syncSystemAgyTokenIfMissing(accountId).catch(() => {});
+    isolatedEmailCache.delete(accountId);
+    usageCache.delete(accountId);
+
+    const usage = await getUsage({ id: accountId, email: signedInEmail }, { force: true }).catch(
+      () => null,
+    );
+    return { accountId, signedInEmail, usage };
+  }
+
+  /**
+   * On non-macOS hosts (Android / Linux) where file-based token storage is used, ensures
+   * `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` is populated from the active
+   * isolated account whenever system `agy` has no login yet so CLI + default provider work seamlessly.
+   */
+  async function syncSystemAgyTokenIfMissing(accountId: string, force = false): Promise<boolean> {
+    if (process.platform === "darwin" || process.platform === "win32") return false;
+    const sysCliDir = join(homedir(), ".gemini", "antigravity-cli");
+    const sysPrimary = join(sysCliDir, "antigravity-oauth-token");
+    if (!force && existsSync(sysPrimary)) {
+      const st = await stat(sysPrimary).catch(() => null);
+      if (st && st.isFile() && st.size > 0) return false;
+    }
+
+    const isoHome = isolatedHomeForAccount(accountId);
+    await ensureFileStorageToken(isoHome).catch(() => {});
+    const isoCliDir = join(isoHome, ".gemini", "antigravity-cli");
+    const srcPrimary = join(isoCliDir, "antigravity-oauth-token");
+    const srcUnified = join(isoCliDir, "antigravity-oauth-token-unified");
+    const srcToUse = existsSync(srcPrimary) ? srcPrimary : existsSync(srcUnified) ? srcUnified : null;
+    if (!srcToUse) return false;
+
+    await ensurePrivateDir(sysCliDir);
+    await copyFile(srcToUse, sysPrimary);
+    await chmod(sysPrimary, 0o600).catch(() => {});
+    if (existsSync(srcUnified)) {
+      const sysUnified = join(sysCliDir, "antigravity-oauth-token-unified");
+      await copyFile(srcUnified, sysUnified).catch(() => {});
+      await chmod(sysUnified, 0o600).catch(() => {});
+    }
+    const isoSession = join(isoHome, ".gemini", "antigravity-unified-session");
+    if (existsSync(isoSession)) {
+      const sysSession = join(homedir(), ".gemini", "antigravity-unified-session");
+      await copyFile(isoSession, sysSession).catch(() => {});
+      await chmod(sysSession, 0o600).catch(() => {});
+    }
+    systemStatusCache = null;
+    return true;
+  }
+
+  async function exportAccountTokens(accountId: string): Promise<{
+    agyOAuthTokenBase64: string | null;
+    agyOAuthUnifiedBase64: string | null;
+    agyUnifiedSessionBase64: string | null;
+  }> {
+    const isoHome = isolatedHomeForAccount(accountId);
+    await ensureFileStorageToken(isoHome).catch(() => {});
+    const readB64 = async (p: string): Promise<string | null> => {
+      try {
+        const buf = await readFile(p);
+        return buf.length > 0 ? buf.toString("base64") : null;
+      } catch {
+        return null;
+      }
+    };
+    const [tok, uni, sess] = await Promise.all([
+      readB64(join(isoHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+      readB64(join(isoHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")),
+      readB64(join(isoHome, ".gemini", "antigravity-unified-session")),
+    ]);
+    return {
+      agyOAuthTokenBase64: tok,
+      agyOAuthUnifiedBase64: uni,
+      agyUnifiedSessionBase64: sess,
+    };
+  }
+
+  async function importAccountTokens(
+    accountId: string,
+    email: string,
+    tokens: {
+      agyOAuthTokenBase64: string | null;
+      agyOAuthUnifiedBase64: string | null;
+      agyUnifiedSessionBase64: string | null;
+    },
+  ): Promise<boolean> {
+    if (!tokens.agyOAuthTokenBase64 && !tokens.agyOAuthUnifiedBase64) return false;
+    const isoHome = isolatedHomeForAccount(accountId);
+    const isoCliDir = join(isoHome, ".gemini", "antigravity-cli");
+    await ensurePrivateDir(isoCliDir);
+    const writeB64 = async (dest: string, b64: string | null) => {
+      if (!b64) return;
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length === 0) return;
+      await writeFile(dest, buf, { mode: 0o600 });
+      if (process.platform !== "win32") await chmod(dest, 0o600).catch(() => {});
+    };
+    await writeB64(
+      join(isoCliDir, "antigravity-oauth-token"),
+      tokens.agyOAuthTokenBase64 ?? tokens.agyOAuthUnifiedBase64,
+    );
+    await writeB64(
+      join(isoCliDir, "antigravity-oauth-token-unified"),
+      tokens.agyOAuthUnifiedBase64 ?? tokens.agyOAuthTokenBase64,
+    );
+    await writeB64(
+      join(isoHome, ".gemini", "antigravity-unified-session"),
+      tokens.agyUnifiedSessionBase64,
+    );
+    await writePersistedIsolatedEmail(accountId, email);
+    await ensureSharedLinks(isoHome).catch(() => {});
+    await syncSystemAgyTokenIfMissing(accountId).catch(() => {});
+    isolatedEmailCache.delete(accountId);
+    usageCache.delete(accountId);
+    return true;
   }
 
   async function disconnectAccount(accountId: string): Promise<void> {
@@ -1493,7 +1812,10 @@ child.on("exit", (code, signal) => {
   }
 
   async function close(): Promise<void> {
-    await Promise.allSettled([...pendingLogins.keys()].map((id) => cancelLogin(id)));
+    await Promise.allSettled([
+      ...[...pendingLogins.keys()].map((id) => cancelLogin(id)),
+      ...[...pendingStandaloneLogins.keys()].map((id) => cancelStandaloneLogin(id)),
+    ]);
   }
 
   return {
@@ -1504,6 +1826,12 @@ child.on("exit", (code, signal) => {
     startLogin,
     completeLogin,
     cancelLogin,
+    startStandaloneLogin,
+    completeStandaloneLogin,
+    cancelStandaloneLogin,
+    syncSystemAgyTokenIfMissing,
+    exportAccountTokens,
+    importAccountTokens,
     disconnectAccount,
     getUsage,
     refreshLogin,

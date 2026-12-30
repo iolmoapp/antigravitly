@@ -72,7 +72,8 @@ export function StatusBadge({
         borderWidth: 1,
         borderColor: toneColor,
         backgroundColor: colors.surface1,
-        flexShrink: 0,
+        flexShrink: 1,
+        maxWidth: "100%",
       }}
     >
       <View
@@ -81,16 +82,19 @@ export function StatusBadge({
           height: 7,
           borderRadius: 999,
           backgroundColor: toneColor,
+          flexShrink: 0,
         }}
       />
       <Text
         numberOfLines={1}
+        ellipsizeMode="tail"
         style={{
           color: toneColor,
           fontSize: sizes.sm,
           lineHeight: sizes.sm + 4,
           fontWeight: "500",
           includeFontPadding: false,
+          flexShrink: 1,
         }}
       >
         {label}
@@ -154,18 +158,21 @@ export function ActionButton({
         borderColor,
         backgroundColor,
         opacity: disabled ? 0.5 : 1,
-        flexShrink: 0,
+        flexShrink: 1,
+        maxWidth: "100%",
       }}
     >
       {icon ? <Icon name={icon} size={14} color={textColor} /> : null}
       <Text
         numberOfLines={1}
+        ellipsizeMode="tail"
         style={{
           color: textColor,
           fontSize: sizes.sm,
           lineHeight: sizes.sm + 4,
           fontWeight: "500",
           includeFontPadding: false,
+          flexShrink: 1,
         }}
       >
         {label}

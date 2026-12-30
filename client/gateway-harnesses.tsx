@@ -249,29 +249,54 @@ export function GatewayHarnessesSection({
   const gatewayBusy =
     gatewayStartMut.isPending || gatewayStopMut.isPending || gatewayRestartMut.isPending;
 
+  const gatewayBadge = gw ? (
+    <StatusBadge
+      label={
+        gw.running
+          ? gw.managedByPlugin
+            ? `Running · :${gw.port}`
+            : `External · :${gw.port}`
+          : "Stopped"
+      }
+      tone={gw.running ? "success" : "neutral"}
+      theme={theme}
+    />
+  ) : null;
+
+  const syncSelectedButton = (
+    <ActionButton
+      label={
+        syncMut.isPending
+          ? "Syncing..."
+          : `Sync Selected (${enabledInstalledIds.length})`
+      }
+      icon="RefreshCw"
+      variant="primary"
+      disabled={
+        enabledInstalledIds.length === 0 ||
+        !hasConnectedAccount ||
+        !gemAvailable ||
+        syncMut.isPending
+      }
+      onPress={() => syncMut.mutate(enabledInstalledIds)}
+      theme={theme}
+    />
+  );
+
   return (
     <View style={{ gap: compact ? 18 : 24 }}>
       {/* Local Gem Gateway Lifecycle */}
       <SettingsSection
         title="Local Gem Gateway (OpenAI-Compatible)"
-        trailing={
-          gw ? (
-            <StatusBadge
-              label={
-                gw.running
-                  ? gw.managedByPlugin
-                    ? `Running · :${gw.port}`
-                    : `External · :${gw.port}`
-                  : "Stopped"
-              }
-              tone={gw.running ? "success" : "neutral"}
-              theme={theme}
-            />
-          ) : null
-        }
+        trailing={compact ? undefined : gatewayBadge}
       >
         <SettingsCard>
           <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
+            {compact && gatewayBadge ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {gatewayBadge}
+              </View>
+            ) : null}
             {sectionError ? (
               <CalloutBanner message={sectionError} tone="danger" theme={theme} />
             ) : null}
@@ -442,27 +467,14 @@ export function GatewayHarnessesSection({
       {/* Agentic Workflow Harnesses (Strictly OpenAI-compatible: Codex, Pi, OpenCode) */}
       <SettingsSection
         title="Agentic Workflow Harnesses"
-        trailing={
-          <ActionButton
-            label={
-              syncMut.isPending
-                ? "Syncing..."
-                : `Sync Selected (${enabledInstalledIds.length})`
-            }
-            icon="RefreshCw"
-            variant="primary"
-            disabled={
-              enabledInstalledIds.length === 0 ||
-              !hasConnectedAccount ||
-              !gemAvailable ||
-              syncMut.isPending
-            }
-            onPress={() => syncMut.mutate(enabledInstalledIds)}
-            theme={theme}
-          />
-        }
+        trailing={compact ? undefined : syncSelectedButton}
       >
         <View style={{ gap: 12 }}>
+          {compact ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {syncSelectedButton}
+            </View>
+          ) : null}
           <SettingsCard>
             <SettingsSwitch
               label="Auto-resync enabled harnesses on account or port change"

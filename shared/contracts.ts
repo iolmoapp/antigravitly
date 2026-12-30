@@ -600,6 +600,7 @@ export const reconnectAccountRpc = defineRpc({
     account: accountSummarySchema,
     reconnected: z.boolean(),
     needsBrowserLogin: z.boolean(),
+    browserAutoExtractSupported: z.boolean().optional(),
     loginUrl: z.string().url().nullable(),
     launchedBrowser: z.boolean(),
     reason: z.string().nullable(),
@@ -669,6 +670,90 @@ export const agyCancelLoginRpc = defineRpc({
   name: "agy.cancel-login",
   input: z.object({ accountId: accountIdSchema }),
   output: acceptedSchema,
+});
+
+export const agyStartStandaloneLoginRpc = defineRpc({
+  name: "agy.start-standalone-login",
+  input: z.object({}),
+  output: z.object({
+    sessionId: z.string().min(1),
+    authUrl: z.string().url(),
+  }),
+});
+
+export const agyCompleteStandaloneLoginRpc = defineRpc({
+  name: "agy.complete-standalone-login",
+  input: z.object({
+    sessionId: z.string().min(1).max(120),
+    codeOrUrl: z.string().trim().min(1).max(4096),
+    label: z.string().trim().min(1).max(60).optional(),
+  }),
+  output: z.object({
+    account: accountSummarySchema,
+    signedInEmail: z.string(),
+    usage: antigravityUsageSchema.nullable(),
+  }),
+});
+
+export const agyCancelStandaloneLoginRpc = defineRpc({
+  name: "agy.cancel-standalone-login",
+  input: z.object({ sessionId: z.string().min(1).max(120) }),
+  output: acceptedSchema,
+});
+
+export const portableAccountSchema = z.object({
+  id: accountIdSchema,
+  label: z.string().min(1).max(60),
+  email: z.email(),
+  slot: slotIndexSchema,
+  defaultModelId: z.string().min(1),
+  availableModels: z.array(hydratedModelSchema),
+  cookie: z.string().nullable(),
+  sessionStateJson: z.string().nullable(),
+  agyOAuthTokenBase64: z.string().nullable(),
+  agyOAuthUnifiedBase64: z.string().nullable(),
+  agyUnifiedSessionBase64: z.string().nullable(),
+  isDefault: z.boolean(),
+  isActiveForAgy: z.boolean(),
+});
+export type PortableAccount = z.output<typeof portableAccountSchema>;
+
+export const hostIdentityRpc = defineRpc({
+  name: "host.identity",
+  input: z.object({}),
+  output: z.object({
+    serverId: z.string().min(1),
+    hostname: z.string().min(1),
+    platform: hostPlatformSchema,
+    connectedWebCount: z.number().int().nonnegative(),
+    connectedAgyCount: z.number().int().nonnegative(),
+    totalAccountCount: z.number().int().nonnegative(),
+  }),
+});
+
+export const exportPortableAccountsRpc = defineRpc({
+  name: "accounts.export-portable",
+  input: z.object({
+    refreshBeforeExport: z.boolean().optional(),
+  }),
+  output: z.object({
+    sourceHostname: z.string().min(1),
+    accounts: z.array(portableAccountSchema),
+  }),
+});
+
+export const importPortableAccountsRpc = defineRpc({
+  name: "accounts.import-portable",
+  input: z.object({
+    sourceHostname: z.string().min(1).max(120).optional(),
+    accounts: z.array(portableAccountSchema).min(1).max(20),
+  }),
+  output: z.object({
+    importedCount: z.number().int().nonnegative(),
+    webConnectedCount: z.number().int().nonnegative(),
+    agyConnectedCount: z.number().int().nonnegative(),
+    accounts: z.array(accountSummarySchema),
+  }),
 });
 
 export const agyDisconnectRpc = defineRpc({

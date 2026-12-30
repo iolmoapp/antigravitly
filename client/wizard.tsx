@@ -6,8 +6,11 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   agyCancelLoginRpc,
+  agyCancelStandaloneLoginRpc,
   agyCompleteLoginRpc,
+  agyCompleteStandaloneLoginRpc,
   agyStartLoginRpc,
+  agyStartStandaloneLoginRpc,
   connectBrowserAccountsRpc,
   getProfileScanRpc,
   importCurlAccountRpc,
@@ -20,13 +23,18 @@ import {
   type HostPlatform,
 } from "../shared/contracts";
 import { defaultAccountLabel } from "../shared/email";
-import { ActionButton, CalloutBanner, StatusBadge, fontSizes } from "./ui-helpers";
+import type { RegisteredAntigravitlyHost } from "./host-registry";
+import { ActionButton, CalloutBanner, StatusBadge, cleanRpcError, fontSizes } from "./ui-helpers";
+
+type WizardMode = "host_sync" | "agy_oauth" | "browser" | "curl";
 
 interface ConnectionWizardProps {
   theme: PluginTheme;
   compact: boolean;
   platform: HostPlatform;
   agyAvailable: boolean;
+  peerHosts?: readonly RegisteredAntigravitlyHost[];
+  onImportFromPeer?: (sourceServerId: string) => Promise<unknown>;
   onRequestInstallAgy: () => void;
   onConnected: () => void;
   onClose: () => void;
@@ -37,6 +45,8 @@ export function ConnectionWizard({
   compact,
   platform,
   agyAvailable,
+  peerHosts = [],
+  onImportFromPeer,
   onRequestInstallAgy,
   onConnected,
   onClose,
@@ -46,7 +56,17 @@ export function ConnectionWizard({
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const [mode, setMode] = useState<"browser" | "curl">(platform === "win32" ? "curl" : "browser");
+  const isDesktopAutoExtractHost = platform === "darwin" || platform === "linux";
+  const initialMode: WizardMode = isDesktopAutoExtractHost
+    ? "browser"
+    : peerHosts.length > 0
+      ? "host_sync"
+      : platform === "other"
+        ? "agy_oauth"
+        : "curl";
+
+  const [mode, setMode] = useState<WizardMode>(initialMode);
+  const [modeUserPicked, setModeUserPicked] = useState(false);
   const [selectedBrowserId, setSelectedBrowserId] = useState<BrowserId | "">("");
   const [selectedProfileDir, setSelectedProfileDir] = useState("");
   const [selectedSlots, setSelectedSlots] = useState<Record<string, { selected: boolean; label: string }>>({});
@@ -55,6 +75,11 @@ export function ConnectionWizard({
   const [curlInspect, setCurlInspect] = useState<CurlInspectResult | null>(null);
   const [curlChosenSlot, setCurlChosenSlot] = useState("");
   const [curlLabel, setCurlLabel] = useState("");
+  const [standaloneSessionId, setStandaloneSessionId] = useState<string | null>(null);
+  const [standaloneAuthUrl, setStandaloneAuthUrl] = useState<string | null>(null);
+  const [standaloneCode, setStandaloneCode] = useState("");
+  const [standaloneLabel, setStandaloneLabel] = useState("");
+  const [importingPeerId, setImportingPeerId] = useState<string | null>(null);
   const [pendingAgyAccounts, setPendingAgyAccounts] = useState<AccountSummary[]>([]);
   const [agyUrls, setAgyUrls] = useState<Record<string, string>>({});
   const [agyCodes, setAgyCodes] = useState<Record<string, string>>({});
@@ -70,10 +95,23 @@ export function ConnectionWizard({
   const startAgyLogin = useRpc(agyStartLoginRpc);
   const completeAgyLogin = useRpc(agyCompleteLoginRpc);
   const cancelAgyLogin = useRpc(agyCancelLoginRpc);
+  const startStandaloneAgy = useRpc(agyStartStandaloneLoginRpc);
+  const completeStandaloneAgy = useRpc(agyCompleteStandaloneLoginRpc);
+  const cancelStandaloneAgy = useRpc(agyCancelStandaloneLoginRpc);
+
+  useEffect(() => {
+    if (modeUserPicked) return;
+    if (!isDesktopAutoExtractHost) {
+      if (peerHosts.length > 0) setMode("host_sync");
+      else if (platform === "other") setMode("agy_oauth");
+      else setMode("curl");
+    }
+  }, [isDesktopAutoExtractHost, modeUserPicked, peerHosts.length, platform]);
 
   const browsersQuery = useQuery({
     queryKey: ["antigravitly", "browsers"],
     queryFn: () => listBrowsers({}),
+    enabled: isDesktopAutoExtractHost,
     retry: false,
   });
 
@@ -241,7 +279,50 @@ export function ConnectionWizard({
       toast.show(`Connected Antigravity for ${res.signedInEmail}.`, { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
     },
-    onError: (err) => setErrorText(err instanceof Error ? err.message : "Could not complete Antigravity login."),
+    onError: (err) => setErrorText(cleanRpcError(err)),
+  });
+
+  const standaloneStartMut = useMutation({
+    mutationFn: () => startStandaloneAgy({}),
+    onSuccess: (res) => {
+      setErrorText("");
+      setStandaloneSessionId(res.sessionId);
+      setStandaloneAuthUrl(res.authUrl);
+      setStandaloneCode("");
+    },
+    onError: (err) => {
+      const msg = cleanRpcError(err);
+      if (/not installed/i.test(msg)) {
+        onRequestInstallAgy();
+        return;
+      }
+      setErrorText(msg);
+    },
+  });
+
+  const standaloneCompleteMut = useMutation({
+    mutationFn: () => {
+      if (!standaloneSessionId) {
+        throw new Error("Start Google Sign-In first.");
+      }
+      return completeStandaloneAgy({
+        sessionId: standaloneSessionId,
+        codeOrUrl: standaloneCode.trim(),
+        label: standaloneLabel.trim() || undefined,
+      });
+    },
+    onSuccess: (res) => {
+      setErrorText("");
+      setStandaloneSessionId(null);
+      setStandaloneAuthUrl(null);
+      setStandaloneCode("");
+      setStandaloneLabel("");
+      toast.show(`Signed into Antigravity as ${res.signedInEmail}.`, { variant: "success" });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "env"] });
+      onConnected();
+    },
+    onError: (err) => setErrorText(cleanRpcError(err)),
   });
 
   const discoveredAccounts =
@@ -306,21 +387,49 @@ export function ConnectionWizard({
       </View>
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {peerHosts.length > 0 && onImportFromPeer ? (
+          <ActionButton
+            label="Sync from Host"
+            icon="Download"
+            variant={mode === "host_sync" ? "primary" : "secondary"}
+            onPress={() => {
+              setModeUserPicked(true);
+              setMode("host_sync");
+              setErrorText("");
+            }}
+            theme={theme}
+          />
+        ) : null}
         <ActionButton
-          label="Browser Discovery"
-          icon="Globe"
-          variant={mode === "browser" ? "primary" : "secondary"}
+          label="Antigravity (Google OAuth)"
+          icon="Sparkles"
+          variant={mode === "agy_oauth" ? "primary" : "secondary"}
           onPress={() => {
-            setMode("browser");
+            setModeUserPicked(true);
+            setMode("agy_oauth");
             setErrorText("");
           }}
           theme={theme}
         />
+        {isDesktopAutoExtractHost ? (
+          <ActionButton
+            label="Browser Discovery"
+            icon="Globe"
+            variant={mode === "browser" ? "primary" : "secondary"}
+            onPress={() => {
+              setModeUserPicked(true);
+              setMode("browser");
+              setErrorText("");
+            }}
+            theme={theme}
+          />
+        ) : null}
         <ActionButton
           label="Import via Copy as cURL"
           icon="KeyRound"
           variant={mode === "curl" ? "primary" : "secondary"}
           onPress={() => {
+            setModeUserPicked(true);
             setMode("curl");
             setErrorText("");
           }}
@@ -491,6 +600,191 @@ export function ConnectionWizard({
               theme={theme}
             />
           </View>
+        </View>
+      ) : mode === "host_sync" && peerHosts.length > 0 && onImportFromPeer ? (
+        <View style={{ gap: 12 }}>
+          <CalloutBanner
+            title="Sync Accounts from Another Connected Host"
+            message="Copies fresh Gemini Web sessions and Antigravity OAuth tokens directly from a connected Paseo desktop/host over your encrypted Paseo connection — works from both desktop and mobile without DevTools."
+            tone="accent"
+            theme={theme}
+          />
+          <View style={{ gap: 8 }}>
+            {peerHosts.map((peer) => (
+              <View
+                key={peer.serverId}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface0,
+                  gap: 8,
+                }}
+              >
+                <View style={{ gap: 2 }}>
+                  <Text style={{ color: colors.foreground, fontSize: sizes.base, fontWeight: "600" }}>
+                    {peer.hostname}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                    {peer.connectedWebCount} Gemini Web · {peer.connectedAgyCount} Antigravity ({peer.platform})
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <ActionButton
+                    label={
+                      importingPeerId === peer.serverId
+                        ? `Importing from ${peer.hostname}...`
+                        : `Import Accounts from ${peer.hostname}`
+                    }
+                    icon="Download"
+                    variant="primary"
+                    disabled={importingPeerId !== null}
+                    onPress={() => {
+                      setErrorText("");
+                      setImportingPeerId(peer.serverId);
+                      void onImportFromPeer(peer.serverId)
+                        .then(() => onConnected())
+                        .catch((err) => setErrorText(cleanRpcError(err)))
+                        .finally(() => setImportingPeerId(null));
+                    }}
+                    theme={theme}
+                  />
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : mode === "agy_oauth" ? (
+        <View style={{ gap: 12 }}>
+          <CalloutBanner
+            title="Direct Google OAuth Sign-In for Antigravity (agy)"
+            message={
+              "Works directly on Android, mobile, and remote hosts without desktop browser cookies.\n" +
+              "1. Tap Start Google Sign-In, then open the Google Sign-In page in your browser.\n" +
+              "2. Pick your Google account; when redirected to antigravity.google/oauth-callback, copy the authorization code (or full URL) and paste it below."
+            }
+            tone="neutral"
+            theme={theme}
+          />
+
+          {!agyAvailable ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <ActionButton
+                label="Approve & Install agy CLI..."
+                icon="Download"
+                variant="primary"
+                onPress={onRequestInstallAgy}
+                theme={theme}
+              />
+            </View>
+          ) : !standaloneAuthUrl ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <ActionButton
+                label={standaloneStartMut.isPending ? "Generating Sign-In URL..." : "Start Google Sign-In"}
+                icon="KeyRound"
+                variant="primary"
+                disabled={standaloneStartMut.isPending}
+                onPress={() => standaloneStartMut.mutate()}
+                theme={theme}
+              />
+            </View>
+          ) : (
+            <View style={{ gap: 10 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label="Open Google Sign-In"
+                  icon="ExternalLink"
+                  variant="primary"
+                  onPress={() => {
+                    void openExternalUrl(standaloneAuthUrl);
+                  }}
+                  theme={theme}
+                />
+                <ActionButton
+                  label="Copy Sign-In URL"
+                  icon="Copy"
+                  onPress={() => {
+                    void copyText(standaloneAuthUrl)
+                      .then(() => toast.show("Copied Google Sign-In URL.", { variant: "success" }))
+                      .catch(() => toast.error("Clipboard unavailable."));
+                  }}
+                  theme={theme}
+                />
+              </View>
+
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: colors.foreground, fontSize: sizes.sm, fontWeight: "600" }}>
+                  Authorization Code or Callback URL
+                </Text>
+                <TextInput
+                  accessibilityLabel="Antigravity authorization code or callback URL"
+                  value={standaloneCode}
+                  onChangeText={setStandaloneCode}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="Paste code or https://antigravity.google/oauth-callback?code=..."
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    color: colors.foreground,
+                    backgroundColor: colors.surface0,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    fontSize: sizes.code,
+                  }}
+                />
+              </View>
+
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                  Display Name (optional)
+                </Text>
+                <TextInput
+                  accessibilityLabel="Account display name"
+                  value={standaloneLabel}
+                  onChangeText={setStandaloneLabel}
+                  placeholder="e.g. Personal or Work"
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    color: colors.foreground,
+                    backgroundColor: colors.surface0,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    fontSize: sizes.sm,
+                  }}
+                />
+              </View>
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label={standaloneCompleteMut.isPending ? "Completing Sign-In..." : "Complete Sign-In"}
+                  icon="Check"
+                  variant="primary"
+                  disabled={!standaloneCode.trim() || standaloneCompleteMut.isPending}
+                  onPress={() => standaloneCompleteMut.mutate()}
+                  theme={theme}
+                />
+                <ActionButton
+                  label="Cancel"
+                  onPress={() => {
+                    if (standaloneSessionId) {
+                      void cancelStandaloneAgy({ sessionId: standaloneSessionId });
+                    }
+                    setStandaloneSessionId(null);
+                    setStandaloneAuthUrl(null);
+                    setStandaloneCode("");
+                  }}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          )}
         </View>
       ) : mode === "browser" ? (
         <View style={{ gap: 12 }}>

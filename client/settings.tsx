@@ -9,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   EFFORT_OPTIONS,
@@ -18,6 +18,8 @@ import {
   ensureDepsRpc,
   envStatusRpc,
   getInstallableCliCatalog,
+  hostIdentityRpc,
+  importPortableAccountsRpc,
   listAccountsRpc,
   updateSettingsRpc,
   updateToolsRpc,
@@ -29,6 +31,12 @@ import {
 } from "../shared/contracts";
 import { AccountCard } from "./account-card";
 import { GatewayHarnessesSection } from "./gateway-harnesses";
+import {
+  getAntigravitlyHostsSnapshot,
+  importAccountsFromPeerHost,
+  refreshAllAntigravitlyHosts,
+  subscribeAntigravitlyHosts,
+} from "./host-registry";
 import {
   ActionButton,
   CalloutBanner,
@@ -70,6 +78,45 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const saveSettings = useRpc(updateSettingsRpc);
   const fetchAccounts = useRpc(listAccountsRpc);
   const clearHistory = useRpc(clearSessionHistoryRpc);
+  const fetchIdentity = useRpc(hostIdentityRpc);
+  const importPortableAccounts = useRpc(importPortableAccountsRpc);
+
+  const registeredHosts = useSyncExternalStore(
+    subscribeAntigravitlyHosts,
+    getAntigravitlyHostsSnapshot,
+    getAntigravitlyHostsSnapshot,
+  );
+
+  const identityQuery = useQuery({
+    queryKey: ["antigravitly", "identity"],
+    queryFn: () => fetchIdentity({}),
+    retry: false,
+  });
+
+  useEffect(() => {
+    void refreshAllAntigravitlyHosts().catch(() => {});
+  }, []);
+
+  const currentServerId = identityQuery.data?.serverId ?? "";
+  const peerHostsWithAccounts = registeredHosts.filter(
+    (h) => h.serverId && h.serverId !== currentServerId && (h.connectedWebCount > 0 || h.connectedAgyCount > 0),
+  );
+
+  const importFromPeerMutation = useMutation({
+    mutationFn: (sourceServerId: string) =>
+      importAccountsFromPeerHost(sourceServerId, (payload) => importPortableAccounts(payload)),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "env"] });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "gateway"] });
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "harnesses"] });
+      toast.show(
+        `Synced ${res.importedCount} account${res.importedCount === 1 ? "" : "s"} from ${res.sourceHostname} (${res.webConnectedCount} Gemini Web, ${res.agyConnectedCount} Antigravity).`,
+        { variant: "success" },
+      );
+    },
+    onError: (err) => toast.error(cleanRpcError(err)),
+  });
 
   const envQuery = useQuery({
     queryKey: ["antigravitly", "env"],
@@ -220,69 +267,96 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
     void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
   }
 
+  const healthBadges = (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      {codexHealth?.available ? (
+        <StatusBadge
+          label={codexHealth.version ?? "codex ready"}
+          tone="success"
+          theme={theme}
+        />
+      ) : null}
+      {opencodeHealth?.available ? (
+        <StatusBadge
+          label={opencodeHealth.version ?? "opencode ready"}
+          tone="success"
+          theme={theme}
+        />
+      ) : null}
+      {piHealth ? (
+        <StatusBadge
+          label={
+            piHealth.available
+              ? `pi ${piHealth.version ?? "ready"}`
+              : piHealth.installing
+                ? "pi installing..."
+                : "pi missing"
+          }
+          tone={piHealth.available ? "success" : piHealth.installing ? "accent" : "warning"}
+          theme={theme}
+        />
+      ) : null}
+      {agyHealth ? (
+        <StatusBadge
+          label={
+            agyHealth.available
+              ? `agy ${agyHealth.version ?? "ready"}`
+              : agyHealth.installing
+                ? "agy installing..."
+                : "agy missing"
+          }
+          tone={agyHealth.available ? "success" : agyHealth.installing ? "accent" : "warning"}
+          theme={theme}
+        />
+      ) : null}
+      {health ? (
+        <StatusBadge
+          label={
+            health.cliInstalled
+              ? (health.version ?? "gem ready")
+              : "gem embedded (CLI optional)"
+          }
+          tone={health.available ? "success" : "danger"}
+          theme={theme}
+        />
+      ) : null}
+    </View>
+  );
+
+  const accountHeaderActions = (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      <ActionButton
+        label={quotaDisplayMode === "consumed" ? "Showing: Consumed" : "Showing: Remaining"}
+        icon="Gauge"
+        disabled={updateSettingsMutation.isPending}
+        onPress={() =>
+          updateSettingsMutation.mutate({
+            quotaDisplayMode: quotaDisplayMode === "consumed" ? "remaining" : "consumed",
+          })
+        }
+        theme={theme}
+      />
+      <ActionButton
+        label={showWizard ? "Hide Wizard" : "Add Account"}
+        icon={showWizard ? "ChevronUp" : "Plus"}
+        variant="primary"
+        disabled={!health?.available}
+        onPress={() => setShowWizard((prev) => !prev)}
+        theme={theme}
+      />
+    </View>
+  );
+
   return (
     <View style={{ gap: compact ? 18 : 24 }}>
       {/* Step 1: Embedded gem Runtime, agy & Harness CLI Health + One-Click Updater */}
       <SettingsSection
         title="Runtime & CLI Health (agy + gem + harnesses)"
-        trailing={
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {codexHealth?.available ? (
-              <StatusBadge
-                label={codexHealth.version ?? "codex ready"}
-                tone="success"
-                theme={theme}
-              />
-            ) : null}
-            {opencodeHealth?.available ? (
-              <StatusBadge
-                label={opencodeHealth.version ?? "opencode ready"}
-                tone="success"
-                theme={theme}
-              />
-            ) : null}
-            {piHealth ? (
-              <StatusBadge
-                label={
-                  piHealth.available
-                    ? `pi ${piHealth.version ?? "ready"}`
-                    : piHealth.installing
-                      ? "pi installing..."
-                      : "pi missing"
-                }
-                tone={piHealth.available ? "success" : piHealth.installing ? "accent" : "warning"}
-                theme={theme}
-              />
-            ) : null}
-            {agyHealth ? (
-              <StatusBadge
-                label={
-                  agyHealth.available
-                    ? `agy ${agyHealth.version ?? "ready"}`
-                    : agyHealth.installing
-                      ? "agy installing..."
-                      : "agy missing"
-                }
-                tone={agyHealth.available ? "success" : agyHealth.installing ? "accent" : "warning"}
-                theme={theme}
-              />
-            ) : null}
-            {health ? (
-              <StatusBadge
-                label={
-                  health.cliInstalled
-                    ? (health.version ?? "gem ready")
-                    : "gem embedded (CLI optional)"
-                }
-                tone={health.available ? "success" : "danger"}
-                theme={theme}
-              />
-            ) : null}
-          </View>
-        }
+        trailing={compact ? undefined : healthBadges}
       >
         <SettingsCard>
           <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
+            {compact ? healthBadges : null}
             {envQuery.isPending ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
                 Checking embedded gem runtime, agy, and Pi CLI on the Paseo daemon host...
@@ -643,37 +717,48 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
       {/* Step 2 & 3: Connected Google Accounts (Antigravity + Gemini Web) */}
       <SettingsSection
         title={`Connected Google Accounts (${connectedCount}/${accounts.length})`}
-        trailing={
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <ActionButton
-              label={quotaDisplayMode === "consumed" ? "Showing: Consumed" : "Showing: Remaining"}
-              icon="Gauge"
-              disabled={updateSettingsMutation.isPending}
-              onPress={() =>
-                updateSettingsMutation.mutate({
-                  quotaDisplayMode: quotaDisplayMode === "consumed" ? "remaining" : "consumed",
-                })
-              }
-              theme={theme}
-            />
-            <ActionButton
-              label={showWizard ? "Hide Wizard" : "Add Account"}
-              icon={showWizard ? "ChevronUp" : "Plus"}
-              variant="primary"
-              disabled={!health?.available}
-              onPress={() => setShowWizard((prev) => !prev)}
-              theme={theme}
-            />
-          </View>
-        }
+        trailing={compact ? undefined : accountHeaderActions}
       >
         <View style={{ gap: 12 }}>
+          {compact ? accountHeaderActions : null}
+
+          {(hostPlatform === "other" || hostPlatform === "win32" || connectedCount < accounts.length) &&
+          peerHostsWithAccounts.length > 0 ? (
+            <CalloutBanner
+              title="One-Click Sync from Connected Host"
+              message="Transfer fresh Gemini Web cookies and Antigravity OAuth tokens directly from another connected Paseo host (no Copy as cURL needed)."
+              tone="accent"
+              theme={theme}
+            >
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+                {peerHostsWithAccounts.map((peer) => (
+                  <ActionButton
+                    key={peer.serverId}
+                    label={
+                      importFromPeerMutation.isPending &&
+                      importFromPeerMutation.variables === peer.serverId
+                        ? `Syncing from ${peer.hostname}...`
+                        : `Import from ${peer.hostname} (${Math.max(peer.connectedWebCount, peer.connectedAgyCount)} connected)`
+                    }
+                    icon="Download"
+                    variant="primary"
+                    disabled={importFromPeerMutation.isPending}
+                    onPress={() => importFromPeerMutation.mutate(peer.serverId)}
+                    theme={theme}
+                  />
+                ))}
+              </View>
+            </CalloutBanner>
+          ) : null}
+
           {showWizard ? (
             <ConnectionWizard
               theme={theme}
               compact={compact}
               platform={hostPlatform}
               agyAvailable={Boolean(agyHealth?.available)}
+              peerHosts={peerHostsWithAccounts}
+              onImportFromPeer={(serverId) => importFromPeerMutation.mutateAsync(serverId)}
               onRequestInstallAgy={handleRequestInstallAgy}
               onConnected={() => {
                 setShowWizard(false);
@@ -724,8 +809,10 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               account={account}
               theme={theme}
               compact={compact}
+              hostPlatform={hostPlatform}
               quotaDisplayMode={quotaDisplayMode}
               agyAvailable={Boolean(agyHealth?.available)}
+              agyChecking={envQuery.isPending}
               onRequestInstallAgy={handleRequestInstallAgy}
               onChanged={refreshAllAccounts}
             />
