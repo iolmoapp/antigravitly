@@ -7,16 +7,19 @@ import { createSettingsStore } from "../server/settings";
 import type { AccountSummary } from "../shared/contracts";
 import {
   AGY_ACCOUNT_META_KEY,
+  AGY_ACCOUNT_SELECTED_AT_META_KEY,
   extractAccountIdFromSessionSymlinkTarget,
   getSessionAccountCandidateIds,
   LAST_TURN_ACCOUNT_META_KEY,
   LAST_TURN_AGY_ACCOUNT_META_KEY,
   LAST_TURN_WEB_ACCOUNT_META_KEY,
   resolveComposerSelectedAccount,
+  resolveManualSessionAccountId,
   resolveSessionAccountIdFromMetadata,
   RUNNING_AGY_ACCOUNT_META_KEY,
   RUNNING_WEB_ACCOUNT_META_KEY,
   WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_SELECTED_AT_META_KEY,
 } from "../shared/session-account";
 
 const ACC_INFO = "0dadb3d4-99a8-4e8a-8a43-a876c631a4a4";
@@ -78,166 +81,136 @@ afterEach(async () => {
   }
 });
 
-describe("Session account resolution for input bar and running/latest-used preservation", () => {
-  it("uses the starred default for brand-new drafts and new-workspace composers unless explicitly overridden", () => {
-    const draftAgy = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "draft",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {},
-    });
-    expect(draftAgy?.id).toBe(ACC_INFO);
+describe("Starred-default account resolution with timestamped manual overrides", () => {
+  it("uses the starred default for both new AND old sessions (Gemini and Antigravity)", () => {
+    // Brand-new draft & new-workspace sessions follow starred defaults.
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "antigravity",
+        context: "draft",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        activeAgyAccountUpdatedAt: 1000,
+        metadata: {},
+      })?.id,
+    ).toBe(ACC_INFO);
 
-    const draftWeb = resolveComposerSelectedAccount({
-      kind: "gemini-web",
-      context: "new-workspace",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {},
-    });
-    expect(draftWeb?.id).toBe(ACC_IOLMO);
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "gemini-web",
+        context: "new-workspace",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        defaultAccountUpdatedAt: 1000,
+        metadata: {},
+      })?.id,
+    ).toBe(ACC_IOLMO);
 
-    const pinnedDraft = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "draft",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: { [AGY_ACCOUNT_META_KEY]: ACC_OLMO },
-    });
-    expect(pinnedDraft?.id).toBe(ACC_OLMO);
+    // Existing old Antigravity session with running/lastTurn/legacy auto-pinned agyAccountId (no selectedAt)
+    // follows the starred default (info.adsvantedge).
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "antigravity",
+        context: "agent",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        activeAgyAccountUpdatedAt: 1000,
+        metadata: {
+          [AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
+          [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
+          [LAST_TURN_AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
+          [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
+        },
+      })?.id,
+    ).toBe(ACC_INFO);
+
+    // Existing old Gemini Web session with running/lastTurn/providerOptions.accountId (no selectedAt)
+    // follows the starred default (iolmoapp).
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "gemini-web",
+        context: "agent",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        defaultAccountUpdatedAt: 1000,
+        metadata: {
+          [WEB_ACCOUNT_META_KEY]: ACC_OLMO,
+          [RUNNING_WEB_ACCOUNT_META_KEY]: ACC_OLMO,
+          [LAST_TURN_WEB_ACCOUNT_META_KEY]: ACC_OLMO,
+          [LAST_TURN_ACCOUNT_META_KEY]: ACC_OLMO,
+        },
+        optionAccountId: ACC_OLMO,
+      })?.id,
+    ).toBe(ACC_IOLMO);
   });
 
-  it("keeps already-working Antigravity sessions on their running or latest-used account when starred default changes", () => {
-    // Pre-existing idle/running agent whose last turn ran on iolmoapp while starred default changed to info.adsvantedge.
-    const fromLastTurn = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: { [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO },
-    });
-    expect(fromLastTurn?.id).toBe(ACC_IOLMO);
+  it("honors manual account selection on a session until a newer account is starred", () => {
+    // Manual Antigravity pick at t=2000 (>= starred at t=1000) overrides starred default.
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "antigravity",
+        context: "agent",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        activeAgyAccountUpdatedAt: 1000,
+        metadata: {
+          [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
+          [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 2000,
+        },
+      })?.id,
+    ).toBe(ACC_OLMO);
 
-    // Running agent currently executing on info.adsvantedge while an earlier turn ran on iolmoapp
-    // and starred default was later changed to olmopallaroni -> shows currently running info.adsvantedge.
-    const fromRunning = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_OLMO,
-      metadata: {
-        [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_INFO,
-        [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-    });
-    expect(fromRunning?.id).toBe(ACC_INFO);
+    // Later, user stars info.adsvantedge at t=3000 (> manual pick at t=2000) -> supersedes manual pick!
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "antigravity",
+        context: "agent",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        activeAgyAccountUpdatedAt: 3000,
+        metadata: {
+          [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
+          [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 2000,
+        },
+      })?.id,
+    ).toBe(ACC_INFO);
 
-    // Running first-turn agent (no lastTurnAccountId yet) with runningAgyAccountId stamped -> ignores new starred default.
-    const firstTurnRunning = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_OLMO,
-      metadata: { [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_INFO },
-    });
-    expect(firstTurnRunning?.id).toBe(ACC_INFO);
+    // Manual Gemini pick at t=2500 (>= starred at t=1000) overrides starred default.
+    expect(
+      resolveComposerSelectedAccount({
+        kind: "gemini-web",
+        context: "agent",
+        accounts: SAMPLE_ACCOUNTS,
+        defaultAccountId: ACC_IOLMO,
+        activeAgyAccountId: ACC_INFO,
+        defaultAccountUpdatedAt: 1000,
+        metadata: {
+          [WEB_ACCOUNT_META_KEY]: ACC_OLMO,
+          [WEB_ACCOUNT_SELECTED_AT_META_KEY]: 2500,
+        },
+      })?.id,
+    ).toBe(ACC_OLMO);
 
-    // Explicit per-session pick overrides running/lastTurn/default.
-    const explicitPick = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
-        [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
-        [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-    });
-    expect(explicitPick?.id).toBe(ACC_OLMO);
+    // Scheduled send pinned at fire time (t=4000 >= starred at t=3000) wins over starred default.
+    expect(
+      resolveManualSessionAccountId({
+        kind: "antigravity",
+        defaultUpdatedAt: 3000,
+        metadata: {
+          [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
+          [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 4000,
+        },
+      }),
+    ).toBe(ACC_OLMO);
   });
 
-  it("keeps already-working Gemini Web sessions on their running or latest-used account when starred default changes", () => {
-    const fromRunningWeb = resolveComposerSelectedAccount({
-      kind: "gemini-web",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_INFO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [RUNNING_WEB_ACCOUNT_META_KEY]: ACC_OLMO,
-        [LAST_TURN_WEB_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-    });
-    expect(fromRunningWeb?.id).toBe(ACC_OLMO);
-
-    const fromLastTurnWeb = resolveComposerSelectedAccount({
-      kind: "gemini-web",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_INFO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-    });
-    expect(fromLastTurnWeb?.id).toBe(ACC_IOLMO);
-
-    const fromOption = resolveComposerSelectedAccount({
-      kind: "gemini-web",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_INFO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [RUNNING_WEB_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-      optionAccountId: ACC_OLMO,
-    });
-    expect(fromOption?.id).toBe(ACC_OLMO);
-  });
-
-  it("prevents legacy lastTurnAccountId from bleeding across Antigravity <-> Gemini staged switches", () => {
-    // Chat ran on Antigravity (info.adsvantedge); staging Gemini should use Gemini default (iolmoapp).
-    const stagedGemini = resolveComposerSelectedAccount({
-      kind: "gemini-web",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_INFO,
-        [LAST_TURN_AGY_ACCOUNT_META_KEY]: ACC_INFO,
-        [LAST_TURN_ACCOUNT_META_KEY]: ACC_INFO,
-      },
-    });
-    expect(stagedGemini?.id).toBe(ACC_IOLMO);
-
-    // Chat ran on Gemini (iolmoapp); staging Antigravity should use Antigravity default (info.adsvantedge).
-    const stagedAgy = resolveComposerSelectedAccount({
-      kind: "antigravity",
-      context: "agent",
-      accounts: SAMPLE_ACCOUNTS,
-      defaultAccountId: ACC_IOLMO,
-      activeAgyAccountId: ACC_INFO,
-      metadata: {
-        [RUNNING_WEB_ACCOUNT_META_KEY]: ACC_IOLMO,
-        [LAST_TURN_WEB_ACCOUNT_META_KEY]: ACC_IOLMO,
-        [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
-      },
-    });
-    expect(stagedAgy?.id).toBe(ACC_INFO);
-  });
-
-  it("falls back to connected running Antigravity account if explicit selection became disconnected", () => {
+  it("falls back to starred Antigravity account if manually picked account became disconnected", () => {
     const accountsWithDisconnected = [
       makeAccount(ACC_INFO, "info.adsvantedge", "info.adsvantedge@gmail.com", {
         agyMode: "isolated",
@@ -246,6 +219,7 @@ describe("Session account resolution for input bar and running/latest-used prese
       makeAccount(ACC_IOLMO, "iolmoapp", "iolmoapp@gmail.com", {
         agyMode: "system",
         agyConnected: true,
+        isActiveForAgy: true,
       }),
     ];
     const resolved = resolveComposerSelectedAccount({
@@ -253,34 +227,40 @@ describe("Session account resolution for input bar and running/latest-used prese
       context: "agent",
       accounts: accountsWithDisconnected,
       defaultAccountId: ACC_INFO,
-      activeAgyAccountId: ACC_INFO,
+      activeAgyAccountId: ACC_IOLMO,
+      activeAgyAccountUpdatedAt: 1000,
       metadata: {
         [AGY_ACCOUNT_META_KEY]: ACC_INFO,
-        [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
+        [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 2000,
       },
     });
     expect(resolved?.id).toBe(ACC_IOLMO);
   });
 
-  it("produces deduplicated candidate order for server open/turn hooks", () => {
+  it("returns empty server candidate list when no post-star manual override exists", () => {
     expect(
       getSessionAccountCandidateIds({
         kind: "antigravity",
+        defaultUpdatedAt: 2000,
         metadata: {
           [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
+          [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 1500,
           [RUNNING_AGY_ACCOUNT_META_KEY]: ACC_INFO,
           [LAST_TURN_AGY_ACCOUNT_META_KEY]: ACC_IOLMO,
-          [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO,
         },
       }),
-    ).toEqual([ACC_OLMO, ACC_INFO, ACC_IOLMO]);
+    ).toEqual([]);
 
     expect(
       resolveSessionAccountIdFromMetadata({
         kind: "antigravity",
-        metadata: { [LAST_TURN_ACCOUNT_META_KEY]: ACC_IOLMO },
+        defaultUpdatedAt: 2000,
+        metadata: {
+          [AGY_ACCOUNT_META_KEY]: ACC_OLMO,
+          [AGY_ACCOUNT_SELECTED_AT_META_KEY]: 2500,
+        },
       }),
-    ).toBe(ACC_IOLMO);
+    ).toBe(ACC_OLMO);
   });
 
   it("extracts isolated account UUID from session symlink paths on POSIX and Windows and via AntigravityManager", async () => {

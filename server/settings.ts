@@ -12,7 +12,9 @@ import {
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
   gemBinaryPath: "",
   defaultAccountId: null,
+  defaultAccountUpdatedAt: 0,
   activeAgyAccountId: null,
+  activeAgyAccountUpdatedAt: 0,
   defaultEffort: "high",
   showThinking: true,
   quotaDisplayMode: "consumed",

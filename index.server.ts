@@ -57,14 +57,18 @@ import {
 import { isGeminiWebHarnessModel } from "./shared/models";
 import {
   AGY_ACCOUNT_META_KEY,
+  AGY_ACCOUNT_SELECTED_AT_META_KEY,
   getSessionAccountCandidateIds,
   LAST_TURN_ACCOUNT_META_KEY,
   LAST_TURN_AGY_ACCOUNT_META_KEY,
   LAST_TURN_WEB_ACCOUNT_META_KEY,
+  readEpochMs,
+  resolveManualSessionAccountId,
   resolveSessionAccountIdFromMetadata,
   RUNNING_AGY_ACCOUNT_META_KEY,
   RUNNING_WEB_ACCOUNT_META_KEY,
   WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_SELECTED_AT_META_KEY,
 } from "./shared/session-account";
 import { createAccountManager } from "./server/accounts";
 import { createAntigravityManager } from "./server/antigravity";
@@ -243,7 +247,10 @@ export default function contribute(server: PluginServerContext) {
   }): void {
     if (runningAccountsHydrated || runningAccountsHydrationInFlight) return;
     const job = (async () => {
-      const listRes = await paseo.agents.list({ scope: "active" }).catch(() => null);
+      const [listRes, settings] = await Promise.all([
+        paseo.agents.list({ scope: "active" }).catch(() => null),
+        settingsStore.read(),
+      ]);
       if (!listRes) return;
       for (const entry of listRes.entries ?? []) {
         const agent = entry.agent;
@@ -275,6 +282,7 @@ export default function contribute(server: PluginServerContext) {
             resolveSessionAccountIdFromMetadata({
               kind: "gemini-web",
               metadata: meta,
+              defaultUpdatedAt: settings.defaultAccountUpdatedAt,
               optionAccountId,
             });
           if (resolved && existingRunning !== resolved) {
@@ -310,83 +318,22 @@ export default function contribute(server: PluginServerContext) {
     return match;
   }
 
-  // Pin the active/starred account onto newly created sessions so changing the starred default
-  // later applies only to future new sessions and never overwrites already-working ones.
-  const removeCreateHook = server.addHook("agent.create.before", async ({ request }) => {
-    const providerName = request.config.provider;
-    const meta = request.metadata ?? {};
-
-    if (providerName === "antigravity") {
-      const existing =
-        typeof meta[AGY_ACCOUNT_META_KEY] === "string" ? meta[AGY_ACCOUNT_META_KEY].trim() : "";
-      if (existing) return;
-      const effectiveAgyId = await resolveEffectiveAgyAccountId(null);
-      if (!effectiveAgyId) return;
-      return {
-        ...request,
-        metadata: {
-          ...meta,
-          [AGY_ACCOUNT_META_KEY]: effectiveAgyId,
-        },
-      };
-    }
-
-    if (providerName === PROVIDER_ID) {
-      const existing =
-        typeof meta[WEB_ACCOUNT_META_KEY] === "string" ? meta[WEB_ACCOUNT_META_KEY].trim() : "";
-      if (existing) return;
-      const optionId =
-        typeof request.config.providerOptions?.accountId === "string"
-          ? request.config.providerOptions.accountId.trim()
-          : "";
-      const effectiveWebId = await resolveEffectiveWebAccountId(optionId || null);
-      if (!effectiveWebId) return;
-      return {
-        ...request,
-        metadata: {
-          ...meta,
-          [WEB_ACCOUNT_META_KEY]: effectiveWebId,
-        },
-      };
-    }
-
-    if (
-      (providerName === "pi" || providerName === "opencode" || providerName === "codex") &&
-      isGeminiWebHarnessModel(providerName, request.config.model)
-    ) {
-      const existing =
-        typeof meta[WEB_ACCOUNT_META_KEY] === "string" ? meta[WEB_ACCOUNT_META_KEY].trim() : "";
-      if (existing) return;
-      const effectiveWebId = await resolveEffectiveWebAccountId(null);
-      if (!effectiveWebId) return;
-      return {
-        ...request,
-        metadata: {
-          ...meta,
-          [WEB_ACCOUNT_META_KEY]: effectiveWebId,
-        },
-      };
-    }
-  });
+  // New sessions remain unpinned so they follow the starred/default account unless manually
+  // overridden in the composer (or pinned by a Forkly scheduled send).
+  const removeCreateHook = () => {};
 
   // Routes Antigravity (`agy`), Gemini (`antigravitly`), and Pi/OpenCode/Codex Gemini Web sessions
-  // to their selected/running/latest-used account and passes session account locators for single-account Usage popovers.
+  // to their active manual override (if newer than the last starred default) or the starred default.
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    const settings = await settingsStore.read();
+
     if (request.provider === PROVIDER_ID) {
-      const metaCandidates = getSessionAccountCandidateIds({
+      const manualWebId = resolveManualSessionAccountId({
         kind: "gemini-web",
         metadata: request.metadata,
+        defaultUpdatedAt: settings.defaultAccountUpdatedAt,
       });
-      const explicitWeb =
-        typeof request.metadata?.[WEB_ACCOUNT_META_KEY] === "string"
-          ? request.metadata[WEB_ACCOUNT_META_KEY].trim()
-          : "";
-      const targetAccountId =
-        (await resolveEffectiveWebAccountId([
-          explicitWeb || null,
-          provider.getAgentAccountId(request.agentId),
-          ...metaCandidates,
-        ])) ?? "";
+      const targetAccountId = (await resolveEffectiveWebAccountId(manualWebId)) ?? "";
       if (targetAccountId) {
         provider.setAgentAccountId(request.agentId, targetAccountId);
         const prevRunning =
@@ -416,23 +363,26 @@ export default function contribute(server: PluginServerContext) {
       request.provider === "opencode" ||
       request.provider === "codex"
     ) {
-      const boundWebId = resolveSessionAccountIdFromMetadata({
+      const manualWebId = resolveManualSessionAccountId({
         kind: "gemini-web",
         metadata: request.metadata,
+        defaultUpdatedAt: settings.defaultAccountUpdatedAt,
       });
-      if (boundWebId) {
-        await gateway.syncAccountCredentialsById(boundWebId).catch(() => {});
+      const targetWebId = await resolveEffectiveWebAccountId(manualWebId);
+      if (targetWebId) {
+        await gateway.syncAccountCredentialsById(targetWebId).catch(() => {});
       }
       return;
     }
 
     if (request.provider !== "antigravity") return;
     pendingAgyReloadAgentIds.delete(request.agentId);
-    const sessionCandidates = getSessionAccountCandidateIds({
+    const manualAgyId = resolveManualSessionAccountId({
       kind: "antigravity",
       metadata: request.metadata,
+      defaultUpdatedAt: settings.activeAgyAccountUpdatedAt,
     });
-    const effectiveAgyId = await resolveEffectiveAgyAccountId(sessionCandidates);
+    const effectiveAgyId = await resolveEffectiveAgyAccountId(manualAgyId);
     if (effectiveAgyId) {
       activeAgyAccountByAgentId.set(request.agentId, effectiveAgyId);
       const prevRunning =
@@ -550,6 +500,8 @@ export default function contribute(server: PluginServerContext) {
   // Keep running account metadata stamped across Antigravity, Gemini, and Gemini Web harnesses,
   // and sync local gateway credentials right before each Pi / OpenCode / Codex turn.
   const removeTurnBeforeHook = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
+    const settings = await settingsStore.read();
+
     if (agent.provider === "antigravity") {
       const existingRunning =
         typeof agent.metadata?.[RUNNING_AGY_ACCOUNT_META_KEY] === "string"
@@ -572,7 +524,11 @@ export default function contribute(server: PluginServerContext) {
       const liveId =
         provider.getAgentAccountId(agent.id) ||
         (await resolveEffectiveWebAccountId(
-          getSessionAccountCandidateIds({ kind: "gemini-web", metadata: agent.metadata }),
+          getSessionAccountCandidateIds({
+            kind: "gemini-web",
+            metadata: agent.metadata,
+            defaultUpdatedAt: settings.defaultAccountUpdatedAt,
+          }),
         ));
       const existingRunning =
         typeof agent.metadata?.[RUNNING_WEB_ACCOUNT_META_KEY] === "string"
@@ -598,7 +554,11 @@ export default function contribute(server: PluginServerContext) {
     const activeModel = snap?.agent.model ?? snap?.agent.runtimeInfo?.model ?? null;
     if (!isGeminiWebHarnessModel(agent.provider, activeModel)) return;
     const targetAccountId = await resolveEffectiveWebAccountId(
-      getSessionAccountCandidateIds({ kind: "gemini-web", metadata: agent.metadata }),
+      getSessionAccountCandidateIds({
+        kind: "gemini-web",
+        metadata: agent.metadata,
+        defaultUpdatedAt: settings.defaultAccountUpdatedAt,
+      }),
     );
     if (targetAccountId) {
       await gateway.syncAccountCredentialsById(targetAccountId).catch(() => {});
@@ -615,11 +575,13 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  // Stamp which account actually executed each completed turn so the input bar, quota counter,
-  // and Forkly's warm-cache countdown stay consistent across account switches and default changes.
+  // Stamp which account actually executed each completed turn so Forkly's warm-cache countdown
+  // invalidates accurately when switching accounts, and drain deferred Antigravity reloads.
   const removeTurnAfterHook = server.addHook(
     "agent.turn.after",
     async ({ agent, outcome }, { paseo }) => {
+      const settings = await settingsStore.read();
+
       if (agent.provider === "antigravity" && pendingAgyReloadAgentIds.delete(agent.id)) {
         if (outcome.kind === "completed") {
           const existingRunning =
@@ -629,7 +591,11 @@ export default function contribute(server: PluginServerContext) {
           const executedId =
             (await detectLiveAgySessionAccountId(agent.id, existingRunning)) ||
             (await resolveEffectiveAgyAccountId(
-              getSessionAccountCandidateIds({ kind: "antigravity", metadata: agent.metadata }),
+              getSessionAccountCandidateIds({
+                kind: "antigravity",
+                metadata: agent.metadata,
+                defaultUpdatedAt: settings.activeAgyAccountUpdatedAt,
+              }),
             ));
           if (executedId) {
             await paseo.agents
@@ -650,7 +616,11 @@ export default function contribute(server: PluginServerContext) {
         const executedId =
           provider.getAgentAccountId(agent.id) ||
           (await resolveEffectiveWebAccountId(
-            getSessionAccountCandidateIds({ kind: "gemini-web", metadata: agent.metadata }),
+            getSessionAccountCandidateIds({
+              kind: "gemini-web",
+              metadata: agent.metadata,
+              defaultUpdatedAt: settings.defaultAccountUpdatedAt,
+            }),
           ));
         if (!executedId) return;
         await paseo.agents
@@ -673,7 +643,11 @@ export default function contribute(server: PluginServerContext) {
         const activeModel = snap?.agent.model ?? snap?.agent.runtimeInfo?.model ?? null;
         if (!isGeminiWebHarnessModel(agent.provider, activeModel)) return;
         const executedId = await resolveEffectiveWebAccountId(
-          getSessionAccountCandidateIds({ kind: "gemini-web", metadata: agent.metadata }),
+          getSessionAccountCandidateIds({
+            kind: "gemini-web",
+            metadata: agent.metadata,
+            defaultUpdatedAt: settings.defaultAccountUpdatedAt,
+          }),
         );
         if (!executedId) return;
         await paseo.agents
@@ -695,7 +669,11 @@ export default function contribute(server: PluginServerContext) {
         const executedId =
           (await detectLiveAgySessionAccountId(agent.id, existingRunning)) ||
           (await resolveEffectiveAgyAccountId(
-            getSessionAccountCandidateIds({ kind: "antigravity", metadata: agent.metadata }),
+            getSessionAccountCandidateIds({
+              kind: "antigravity",
+              metadata: agent.metadata,
+              defaultUpdatedAt: settings.activeAgyAccountUpdatedAt,
+            }),
           ));
         if (!executedId) return;
         activeAgyAccountByAgentId.set(agent.id, executedId);
@@ -920,7 +898,9 @@ export default function contribute(server: PluginServerContext) {
     return {
       accounts: hydrated,
       defaultAccountId,
+      defaultAccountUpdatedAt: settings.defaultAccountUpdatedAt,
       activeAgyAccountId: settings.activeAgyAccountId,
+      activeAgyAccountUpdatedAt: settings.activeAgyAccountUpdatedAt,
     };
   });
 
@@ -956,9 +936,41 @@ export default function contribute(server: PluginServerContext) {
     return { ...result, account: hydrated };
   });
 
-  server.handle(setDefaultAccountRpc, async ({ id }) => {
-    const defaultAccountId = await accounts.setDefault(id);
-    return { defaultAccountId };
+  server.handle(setDefaultAccountRpc, async ({ id }, { paseo }) => {
+    const listRes = await paseo.agents.list({ scope: "active" }).catch(() => null);
+    let maxSelectedAt = 0;
+    const activeEntries = listRes?.entries ?? [];
+    for (const entry of activeEntries) {
+      const ts = readEpochMs(entry.agent.metadata?.[WEB_ACCOUNT_SELECTED_AT_META_KEY]);
+      if (ts > maxSelectedAt) maxSelectedAt = ts;
+    }
+    const defaultAccountId = await accounts.setDefault(id, maxSelectedAt + 1);
+    const updatedSettings = await settingsStore.read();
+
+    // Clear prior manual Gemini Web overrides on active sessions so every open tab immediately
+    // switches to the newly starred default (scheduled sends pin their own account on fire).
+    for (const entry of activeEntries) {
+      const meta = entry.agent.metadata ?? {};
+      if (
+        typeof meta[WEB_ACCOUNT_META_KEY] === "string" ||
+        meta[WEB_ACCOUNT_SELECTED_AT_META_KEY] !== undefined
+      ) {
+        await paseo.agents
+          .ref(entry.agent.id)
+          .setMetadata({
+            [WEB_ACCOUNT_META_KEY]: null,
+            [WEB_ACCOUNT_SELECTED_AT_META_KEY]: null,
+          })
+          .catch(() => {});
+      }
+    }
+
+    await provider.applyDefaultAccount(defaultAccountId).catch(() => {});
+    await gateway.syncAccountCredentialsById(defaultAccountId).catch(() => {});
+    return {
+      defaultAccountId,
+      defaultAccountUpdatedAt: updatedSettings.defaultAccountUpdatedAt,
+    };
   });
 
   server.handle(updateAccountRpc, async ({ id, label, defaultModelId }) => {
@@ -1157,46 +1169,36 @@ export default function contribute(server: PluginServerContext) {
     return antigravity.getUsage(account, { force });
   });
 
-  server.handle(agySetActiveAccountRpc, async ({ accountId }) => {
-    if (accountId !== null) {
-      const account = await requireAccountById(accountId);
-      const link = await antigravity.resolveLinkForAccount(account);
-      if (!link.connected) {
-        throw new AntigravitlyError(
-          "SESSION_EXPIRED",
-          "Connect Antigravity on this account before setting it as active.",
-        );
-      }
-      // Choosing the system-linked account resets to null so default host behavior stays untouched.
-      const nextValue = link.mode === "system" ? null : accountId;
-      await settingsStore.update({ activeAgyAccountId: nextValue });
-      await antigravity.syncSystemAgyTokenIfMissing(accountId, true).catch(() => {});
-      return { activeAgyAccountId: nextValue };
-    }
-    await settingsStore.update({ activeAgyAccountId: null });
-    return { activeAgyAccountId: null };
-  });
-
-  server.handle(agyRefreshLoginRpc, async ({ accountId }) => {
-    const account = await requireAccountById(accountId);
-    return antigravity.refreshLogin(account);
-  });
-
-  server.handle(agySyncAccountSwitchRpc, async (_input, { paseo }) => {
-    const listRes = await paseo.agents.list({ scope: "active" }).catch(() => null);
+  async function syncAllAgyAgentsToEffectiveAccounts(paseo: {
+    agents: {
+      list: (opts: { scope: "active" }) => Promise<{
+        entries?: Array<{
+          agent: {
+            id: string;
+            provider: string;
+            status: string;
+            metadata?: Record<string, unknown>;
+          };
+        }>;
+      }>;
+      ref: (id: string) => { reload: () => Promise<unknown> };
+    };
+  }): Promise<number> {
+    const [listRes, settings] = await Promise.all([
+      paseo.agents.list({ scope: "active" }).catch(() => null),
+      settingsStore.read(),
+    ]);
     const agyAgents = (listRes?.entries ?? [])
       .map((entry) => entry.agent)
       .filter((a) => a.provider === "antigravity" && a.status !== "closed");
     let reloadedCount = 0;
     for (const agent of agyAgents) {
-      const requestedId =
-        typeof agent.metadata?.[AGY_ACCOUNT_META_KEY] === "string"
-          ? agent.metadata[AGY_ACCOUNT_META_KEY].trim()
-          : "";
-      // Only reload sessions with an explicit per-session selection; never overwrite other
-      // already-working sessions with the starred global default.
-      if (!requestedId) continue;
-      const desiredId = await resolveEffectiveAgyAccountId(requestedId);
+      const manualId = resolveManualSessionAccountId({
+        kind: "antigravity",
+        metadata: agent.metadata,
+        defaultUpdatedAt: settings.activeAgyAccountUpdatedAt,
+      });
+      const desiredId = await resolveEffectiveAgyAccountId(manualId);
       const existingRunning =
         typeof agent.metadata?.[RUNNING_AGY_ACCOUNT_META_KEY] === "string"
           ? agent.metadata[RUNNING_AGY_ACCOUNT_META_KEY].trim()
@@ -1211,6 +1213,82 @@ export default function contribute(server: PluginServerContext) {
         reloadedCount += 1;
       }
     }
+    return reloadedCount;
+  }
+
+  server.handle(agySetActiveAccountRpc, async ({ accountId }, { paseo }) => {
+    const [currentSettings, listRes] = await Promise.all([
+      settingsStore.read(),
+      paseo.agents.list({ scope: "active" }).catch(() => null),
+    ]);
+    const activeEntries = listRes?.entries ?? [];
+    let maxSelectedAt = 0;
+    for (const entry of activeEntries) {
+      const ts = readEpochMs(entry.agent.metadata?.[AGY_ACCOUNT_SELECTED_AT_META_KEY]);
+      if (ts > maxSelectedAt) maxSelectedAt = ts;
+    }
+    const nextUpdatedAt = Math.max(
+      Date.now(),
+      (currentSettings.activeAgyAccountUpdatedAt ?? 0) + 1,
+      maxSelectedAt + 1,
+    );
+
+    let nextValue: string | null = null;
+    if (accountId !== null) {
+      const account = await requireAccountById(accountId);
+      const link = await antigravity.resolveLinkForAccount(account);
+      if (!link.connected) {
+        throw new AntigravitlyError(
+          "SESSION_EXPIRED",
+          "Connect Antigravity on this account before setting it as active.",
+        );
+      }
+      // Choosing the system-linked account resets to null so default host behavior stays untouched.
+      nextValue = link.mode === "system" ? null : accountId;
+      await settingsStore.update({
+        activeAgyAccountId: nextValue,
+        activeAgyAccountUpdatedAt: nextUpdatedAt,
+      });
+      await antigravity.syncSystemAgyTokenIfMissing(accountId, true).catch(() => {});
+    } else {
+      await settingsStore.update({
+        activeAgyAccountId: null,
+        activeAgyAccountUpdatedAt: nextUpdatedAt,
+      });
+    }
+
+    // Clear prior manual Antigravity overrides on active sessions so every open tab immediately
+    // switches to the newly starred default (scheduled sends pin their own account on fire).
+    for (const entry of activeEntries) {
+      const meta = entry.agent.metadata ?? {};
+      if (
+        typeof meta[AGY_ACCOUNT_META_KEY] === "string" ||
+        meta[AGY_ACCOUNT_SELECTED_AT_META_KEY] !== undefined
+      ) {
+        await paseo.agents
+          .ref(entry.agent.id)
+          .setMetadata({
+            [AGY_ACCOUNT_META_KEY]: null,
+            [AGY_ACCOUNT_SELECTED_AT_META_KEY]: null,
+          })
+          .catch(() => {});
+      }
+    }
+
+    await syncAllAgyAgentsToEffectiveAccounts(paseo).catch(() => {});
+    return {
+      activeAgyAccountId: nextValue,
+      activeAgyAccountUpdatedAt: nextUpdatedAt,
+    };
+  });
+
+  server.handle(agyRefreshLoginRpc, async ({ accountId }) => {
+    const account = await requireAccountById(accountId);
+    return antigravity.refreshLogin(account);
+  });
+
+  server.handle(agySyncAccountSwitchRpc, async (_input, { paseo }) => {
+    const reloadedCount = await syncAllAgyAgentsToEffectiveAccounts(paseo);
     return { reloadedCount };
   });
 

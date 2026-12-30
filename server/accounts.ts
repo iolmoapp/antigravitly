@@ -1519,9 +1519,18 @@ export function createAccountManager(
       return toSummary(updated, defaultAccountId);
     },
 
-    async setDefault(id: string): Promise<string> {
+    async setDefault(id: string, minUpdatedAt = 0): Promise<string> {
       await readAccountRecord(id);
-      await settingsStore.update({ defaultAccountId: id });
+      const current = await settingsStore.read();
+      const updatedAt = Math.max(
+        Date.now(),
+        (current.defaultAccountUpdatedAt ?? 0) + 1,
+        minUpdatedAt,
+      );
+      await settingsStore.update({
+        defaultAccountId: id,
+        defaultAccountUpdatedAt: updatedAt,
+      });
       notifyChange();
       return id;
     },

@@ -285,7 +285,9 @@ export type EnabledHarnesses = z.output<typeof enabledHarnessesSchema>;
 export const pluginSettingsSchema = z.object({
   gemBinaryPath: z.string(),
   defaultAccountId: accountIdSchema.nullable(),
+  defaultAccountUpdatedAt: z.number().nonnegative().default(0),
   activeAgyAccountId: accountIdSchema.nullable(),
+  activeAgyAccountUpdatedAt: z.number().nonnegative().default(0),
   defaultEffort: effortSchema,
   showThinking: z.boolean(),
   quotaDisplayMode: quotaDisplayModeSchema,
@@ -535,7 +537,9 @@ export const listAccountsRpc = defineRpc({
   output: z.object({
     accounts: z.array(accountSummarySchema),
     defaultAccountId: accountIdSchema.nullable(),
+    defaultAccountUpdatedAt: z.number().nonnegative().optional(),
     activeAgyAccountId: accountIdSchema.nullable(),
+    activeAgyAccountUpdatedAt: z.number().nonnegative().optional(),
   }),
 });
 
@@ -610,7 +614,10 @@ export const reconnectAccountRpc = defineRpc({
 export const setDefaultAccountRpc = defineRpc({
   name: "accounts.set-default",
   input: z.object({ id: accountIdSchema }),
-  output: z.object({ defaultAccountId: accountIdSchema }),
+  output: z.object({
+    defaultAccountId: accountIdSchema,
+    defaultAccountUpdatedAt: z.number().nonnegative().optional(),
+  }),
 });
 
 export const updateAccountRpc = defineRpc({
@@ -778,6 +785,7 @@ export const agySetActiveAccountRpc = defineRpc({
   }),
   output: z.object({
     activeAgyAccountId: accountIdSchema.nullable(),
+    activeAgyAccountUpdatedAt: z.number().nonnegative().optional(),
   }),
 });
 

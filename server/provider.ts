@@ -264,6 +264,7 @@ interface ActiveSession {
   choices: ProviderModel[];
   pendingPermissions: Map<string, (response: ProviderPermissionResponse) => void>;
   activeTurn?: { abort: AbortController; done: Promise<void> };
+  pendingDefaultAccountId?: string;
 }
 
 export interface MaterializedImageInfo {
@@ -531,6 +532,7 @@ export function createAntigravitlyProvider(
 ) {
   const activeSessionKeys = new Set<string>();
   const openConnections = new Set<ProviderConnection>();
+  const defaultAccountAppliers = new Set<(accountId: string) => Promise<number>>();
   const liveAccountByAgentId = new Map<string, string>();
   let historyEpoch = 0;
   let pendingWrites = 0;
@@ -732,6 +734,9 @@ export function createAntigravitlyProvider(
       const nonDisconnectedAccounts = allAccounts.filter((a) => a.health !== "disconnected");
 
       const resolvedAccount =
+        (envAccountId &&
+          (connectedAccounts.find((a) => a.id === envAccountId) ??
+            nonDisconnectedAccounts.find((a) => a.id === envAccountId))) ||
         (explicitOptionAccountId &&
           (connectedAccounts.find((a) => a.id === explicitOptionAccountId) ??
             nonDisconnectedAccounts.find((a) => a.id === explicitOptionAccountId))) ||
@@ -768,6 +773,9 @@ export function createAntigravitlyProvider(
           ? normalizeEffortOption(input.config.thinkingOption, settings.defaultEffort)
           : settings.defaultEffort;
 
+      const accountChangedOnReopen = Boolean(
+        existing && resolvedAccount && existing.accountId !== resolvedAccount.id,
+      );
       const conversation: StoredConversation = existing
         ? {
             ...existing,
@@ -775,6 +783,7 @@ export function createAntigravitlyProvider(
             modelId: resolvedAccount
               ? resolveHydratedModelIdForAccount(resolvedAccount, existing.modelId)
               : existing.modelId,
+            ...(accountChangedOnReopen ? { cursor: undefined } : {}),
           }
         : {
             accountId: resolvedAccount!.id,
@@ -1620,6 +1629,13 @@ export function createAntigravitlyProvider(
         .finally(() => {
           session.activeTurn = undefined;
           activeSessionKeys.delete(session.key);
+          const deferredAccountId = session.pendingDefaultAccountId;
+          if (deferredAccountId) {
+            session.pendingDefaultAccountId = undefined;
+            void switchSessionToAccount(input.sessionId, session, deferredAccountId).catch(
+              () => {},
+            );
+          }
         });
 
       session.activeTurn = { abort, done };
@@ -1793,6 +1809,50 @@ export function createAntigravitlyProvider(
       emit({ type: "request.completed", requestId: input.requestId });
     }
 
+    async function switchSessionToAccount(
+      sessionId: string,
+      session: ActiveSession,
+      accountId: string,
+    ): Promise<boolean> {
+      if (closed || session.conversation.accountId === accountId) return false;
+      const { accounts: allAccounts } = await accounts.list();
+      const target =
+        allAccounts.find((a) => a.id === accountId && a.connected) ??
+        allAccounts.find((a) => a.id === accountId && a.health !== "disconnected");
+      if (!target) return false;
+      if (activeSessionKeys.has(session.key)) {
+        session.pendingDefaultAccountId = target.id;
+        return false;
+      }
+      session.pendingDefaultAccountId = undefined;
+      session.choices = buildAccountModels(target);
+      const updated: StoredConversation = {
+        ...session.conversation,
+        accountId: target.id,
+        modelId: resolveHydratedModelIdForAccount(target, session.conversation.modelId),
+        cursor: undefined,
+      };
+      await persistConversation(session, updated).catch(() => {});
+      session.conversation = updated;
+      if (session.agentId) {
+        setAgentAccountId(session.agentId, target.id);
+      }
+      publishConfig(sessionId, session);
+      return true;
+    }
+
+    const applyDefaultToConnection = async (accountId: string): Promise<number> => {
+      if (closed) return 0;
+      let updatedCount = 0;
+      for (const [sessionId, session] of sessions.entries()) {
+        if (await switchSessionToAccount(sessionId, session, accountId)) {
+          updatedCount += 1;
+        }
+      }
+      return updatedCount;
+    };
+    defaultAccountAppliers.add(applyDefaultToConnection);
+
     const conn: ProviderConnection = {
       version: 1,
       capabilities: negotiated,
@@ -1833,6 +1893,7 @@ export function createAntigravitlyProvider(
       },
       async close() {
         closed = true;
+        defaultAccountAppliers.delete(applyDefaultToConnection);
         openConnections.delete(conn);
         const turns = [...sessions.values()]
           .map((session) => session.activeTurn)
@@ -1848,16 +1909,26 @@ export function createAntigravitlyProvider(
     return conn;
   }
 
+  async function applyDefaultAccount(accountId: string): Promise<number> {
+    let total = 0;
+    for (const apply of [...defaultAccountAppliers]) {
+      total += await apply(accountId).catch(() => 0);
+    }
+    return total;
+  }
+
   return {
     registration,
     clearHistory,
     setAgentAccountId,
     getAgentAccountId,
     clearAgentAccountId,
+    applyDefaultAccount,
     async close() {
       const connections = [...openConnections];
       await Promise.allSettled(connections.map((conn) => conn.close()));
       openConnections.clear();
+      defaultAccountAppliers.clear();
       liveAccountByAgentId.clear();
     },
   };

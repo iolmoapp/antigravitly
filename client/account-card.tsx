@@ -356,6 +356,7 @@ export function AccountCard({
   const setDefaultMutation = useMutation({
     mutationFn: () => setDefault({ id: account.id }),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
       broadcastAccountSelection({
         kind: "gemini-web",
         provider: "antigravitly",
@@ -468,13 +469,14 @@ export function AccountCard({
   const agySetActiveMut = useMutation({
     mutationFn: () => setActiveAgy({ accountId: account.id }),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
       broadcastAccountSelection({
         kind: "antigravity",
         provider: "antigravity",
         accountId: account.id,
         context: "default",
       });
-      toast.show(`${account.label} is now active for new Antigravity sessions.`, {
+      toast.show(`${account.label} is now the default Antigravity account.`, {
         variant: "success",
       });
       onChanged();

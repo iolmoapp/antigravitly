@@ -1,7 +1,9 @@
 import type { AccountSummary } from "./contracts";
 
 export const AGY_ACCOUNT_META_KEY = "antigravitly.agyAccountId";
+export const AGY_ACCOUNT_SELECTED_AT_META_KEY = "antigravitly.agyAccountSelectedAt";
 export const WEB_ACCOUNT_META_KEY = "antigravitly.webAccountId";
+export const WEB_ACCOUNT_SELECTED_AT_META_KEY = "antigravitly.webAccountSelectedAt";
 export const RUNNING_AGY_ACCOUNT_META_KEY = "antigravitly.runningAgyAccountId";
 export const RUNNING_WEB_ACCOUNT_META_KEY = "antigravitly.runningWebAccountId";
 export const LAST_TURN_ACCOUNT_META_KEY = "antigravitly.lastTurnAccountId";
@@ -18,6 +20,17 @@ function readNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export function readEpochMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
 /**
  * Extracts the Google account UUID from an isolated Antigravity session symlink target such as
  * `.../plugin-data/antigravitly/accounts/<uuid>/agy-home/.gemini/antigravity-cli`.
@@ -32,15 +45,15 @@ export function extractAccountIdFromSessionSymlinkTarget(targetPath: string): st
 
 export interface SessionAccountMetadataIds {
   explicitId: string | null;
+  selectedAt: number;
   runningId: string | null;
   lastTurnId: string | null;
   legacyLastTurnId: string | null;
 }
 
 /**
- * Reads explicit, currently-running, and latest-used account IDs for a given provider family
- * (`antigravity` or `gemini-web`) from agent metadata while preventing legacy cross-provider
- * `lastTurnAccountId` values from bleeding into a different provider's staged switch.
+ * Reads explicit manual-override, running, and last-turn account metadata for a provider family
+ * (`antigravity` or `gemini-web`).
  */
 export function readSessionAccountMetadataIds(params: {
   kind: SessionAccountKind;
@@ -50,7 +63,9 @@ export function readSessionAccountMetadataIds(params: {
   const meta = params.metadata ?? {};
   const optionId = readNonEmptyString(params.optionAccountId);
   const agyExplicit = readNonEmptyString(meta[AGY_ACCOUNT_META_KEY]);
+  const agySelectedAt = readEpochMs(meta[AGY_ACCOUNT_SELECTED_AT_META_KEY]);
   const webExplicit = readNonEmptyString(meta[WEB_ACCOUNT_META_KEY]);
+  const webSelectedAt = readEpochMs(meta[WEB_ACCOUNT_SELECTED_AT_META_KEY]);
   const agyRunning = readNonEmptyString(meta[RUNNING_AGY_ACCOUNT_META_KEY]);
   const webRunning = readNonEmptyString(meta[RUNNING_WEB_ACCOUNT_META_KEY]);
   const agyLastTurn = readNonEmptyString(meta[LAST_TURN_AGY_ACCOUNT_META_KEY]);
@@ -64,6 +79,7 @@ export function readSessionAccountMetadataIds(params: {
         (webRunning !== null && agyRunning === null && agyLastTurn === null));
     return {
       explicitId: agyExplicit,
+      selectedAt: agySelectedAt,
       runningId: agyRunning,
       lastTurnId: agyLastTurn,
       legacyLastTurnId: legacyBelongsToWeb ? null : rawLegacyLastTurn,
@@ -75,7 +91,9 @@ export function readSessionAccountMetadataIds(params: {
     (rawLegacyLastTurn === agyLastTurn ||
       (agyRunning !== null && webRunning === null && webLastTurn === null));
   return {
-    explicitId: optionId ?? webExplicit,
+    // Only trust providerOptions.accountId if a manual selection timestamp accompanies it.
+    explicitId: webExplicit ?? (webSelectedAt > 0 ? optionId : null),
+    selectedAt: webSelectedAt,
     runningId: webRunning,
     lastTurnId: webLastTurn,
     legacyLastTurnId: legacyBelongsToAgy ? null : rawLegacyLastTurn,
@@ -83,42 +101,57 @@ export function readSessionAccountMetadataIds(params: {
 }
 
 /**
- * Returns the ordered candidate account IDs for an already-created session (most authoritative
- * first): explicit per-session selection -> currently running -> latest completed turn -> legacy
- * lastTurnAccountId. Returns an empty array when the session has no prior account binding.
+ * Returns the manually selected account ID ONLY when it was explicitly chosen by the user
+ * (or pinned by a scheduled send) at or after the most recent starred-default change.
+ * Returning `null` means the session follows the starred/default account.
+ */
+export function resolveManualSessionAccountId(params: {
+  kind: SessionAccountKind;
+  metadata: MetadataLike;
+  defaultUpdatedAt?: number | null;
+  optionAccountId?: string | null;
+}): string | null {
+  const ids = readSessionAccountMetadataIds(params);
+  if (!ids.explicitId || ids.selectedAt <= 0) return null;
+  const starredAt =
+    typeof params.defaultUpdatedAt === "number" && Number.isFinite(params.defaultUpdatedAt)
+      ? params.defaultUpdatedAt
+      : 0;
+  return ids.selectedAt >= starredAt ? ids.explicitId : null;
+}
+
+/**
+ * Returns candidate explicit account IDs for server open/turn hooks. Empty means follow the
+ * starred/default account (both new and old sessions follow the starred default unless manually
+ * selected after the last star).
  */
 export function getSessionAccountCandidateIds(params: {
   kind: SessionAccountKind;
   metadata: MetadataLike;
+  defaultUpdatedAt?: number | null;
   optionAccountId?: string | null;
 }): string[] {
-  const ids = readSessionAccountMetadataIds(params);
-  const out: string[] = [];
-  for (const id of [ids.explicitId, ids.runningId, ids.lastTurnId, ids.legacyLastTurnId]) {
-    if (id && !out.includes(id)) out.push(id);
-  }
-  return out;
+  const manualId = resolveManualSessionAccountId(params);
+  return manualId ? [manualId] : [];
 }
 
 /**
- * Resolves the highest-priority bound account ID from session metadata, or `null` if none is set
- * (indicating a new session that should fall back to the starred/default account).
+ * Resolves the active manual override account ID from session metadata, or `null` when the
+ * session should follow the starred/default account.
  */
 export function resolveSessionAccountIdFromMetadata(params: {
   kind: SessionAccountKind;
   metadata: MetadataLike;
+  defaultUpdatedAt?: number | null;
   optionAccountId?: string | null;
 }): string | null {
-  return getSessionAccountCandidateIds(params)[0] ?? null;
+  return resolveManualSessionAccountId(params);
 }
 
 /**
- * Resolves which account should be displayed as active in the composer input bar:
- * - For already-created sessions (`context === "agent"`): explicit per-session selection ->
- *   currently running account -> latest used account -> starred/default account.
- *   Changing the starred/default account never overwrites an already-working session.
- * - For brand-new sessions (`"draft"` / `"new-workspace"`): explicit per-draft selection ->
- *   starred/default account.
+ * Resolves which account is active in the composer input bar AND quota popover:
+ * - Both new and old sessions follow the starred/default account by default.
+ * - A manual selection overrides the starred default until a newer account is starred.
  */
 export function resolveComposerSelectedAccount(params: {
   kind: SessionAccountKind;
@@ -126,35 +159,38 @@ export function resolveComposerSelectedAccount(params: {
   accounts: readonly AccountSummary[];
   defaultAccountId: string | null;
   activeAgyAccountId: string | null;
+  defaultAccountUpdatedAt?: number | null;
+  activeAgyAccountUpdatedAt?: number | null;
   metadata: MetadataLike;
   optionAccountId?: string | null;
 }): AccountSummary | undefined {
-  const { kind, context, accounts, defaultAccountId, activeAgyAccountId, metadata, optionAccountId } =
-    params;
+  const {
+    kind,
+    accounts,
+    defaultAccountId,
+    activeAgyAccountId,
+    defaultAccountUpdatedAt,
+    activeAgyAccountUpdatedAt,
+    metadata,
+    optionAccountId,
+  } = params;
 
   if (kind === "gemini-web") {
     if (accounts.length === 0) return undefined;
+    const findConnected = (id: string | null | undefined) =>
+      id ? accounts.find((acc) => acc.id === id && acc.connected) : undefined;
     const findById = (id: string | null | undefined) =>
       id ? accounts.find((acc) => acc.id === id) : undefined;
 
-    if (context === "agent") {
-      const candidates = getSessionAccountCandidateIds({
-        kind: "gemini-web",
-        metadata,
-        optionAccountId,
-      });
-      for (const id of candidates) {
-        const match = findById(id);
-        if (match) return match;
-      }
-    } else {
-      const ids = readSessionAccountMetadataIds({
-        kind: "gemini-web",
-        metadata,
-        optionAccountId,
-      });
-      const explicit = findById(ids.explicitId);
-      if (explicit) return explicit;
+    const manualId = resolveManualSessionAccountId({
+      kind: "gemini-web",
+      metadata,
+      defaultUpdatedAt: defaultAccountUpdatedAt,
+      optionAccountId,
+    });
+    if (manualId) {
+      const manual = findConnected(manualId) ?? findById(manualId);
+      if (manual) return manual;
     }
 
     return (
@@ -173,29 +209,17 @@ export function resolveComposerSelectedAccount(params: {
   const findAnyAgy = (id: string | null | undefined) =>
     id ? agyAccounts.find((acc) => acc.id === id) : undefined;
 
-  if (context === "agent") {
-    const candidates = getSessionAccountCandidateIds({
-      kind: "antigravity",
-      metadata,
-    });
-    for (const id of candidates) {
-      const connectedMatch = findConnectedAgy(id);
-      if (connectedMatch) return connectedMatch;
-    }
-    for (const id of candidates) {
-      const anyMatch = findAnyAgy(id);
-      if (anyMatch) return anyMatch;
-    }
-  } else {
-    const ids = readSessionAccountMetadataIds({
-      kind: "antigravity",
-      metadata,
-    });
-    const explicit = findConnectedAgy(ids.explicitId) ?? findAnyAgy(ids.explicitId);
-    if (explicit) return explicit;
+  const manualId = resolveManualSessionAccountId({
+    kind: "antigravity",
+    metadata,
+    defaultUpdatedAt: activeAgyAccountUpdatedAt,
+  });
+  if (manualId) {
+    const manual = findConnectedAgy(manualId);
+    if (manual) return manual;
   }
 
-  const activeGlobal = findAnyAgy(activeAgyAccountId);
+  const activeGlobal = findConnectedAgy(activeAgyAccountId) ?? findAnyAgy(activeAgyAccountId);
   const systemLinked = agyAccounts.find((acc) => acc.antigravity?.mode === "system");
-  return activeGlobal ?? systemLinked ?? agyAccounts[0];
+  return activeGlobal ?? systemLinked ?? agyAccounts.find((acc) => acc.antigravity?.connected) ?? agyAccounts[0];
 }

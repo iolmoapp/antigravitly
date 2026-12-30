@@ -34,11 +34,13 @@ import {
 import { isGeminiWebHarnessModel } from "../shared/models";
 import {
   AGY_ACCOUNT_META_KEY,
+  AGY_ACCOUNT_SELECTED_AT_META_KEY,
   LAST_TURN_ACCOUNT_META_KEY,
   LAST_TURN_AGY_ACCOUNT_META_KEY,
   LAST_TURN_WEB_ACCOUNT_META_KEY,
   resolveComposerSelectedAccount,
   WEB_ACCOUNT_META_KEY,
+  WEB_ACCOUNT_SELECTED_AT_META_KEY,
 } from "../shared/session-account";
 import { cleanRpcError } from "./ui-helpers";
 
@@ -75,6 +77,29 @@ function getWebWindow(): WebWindowLike | null {
   return g.window ?? null;
 }
 
+interface CrossPluginAccountBus {
+  selectedByKind: Record<string, string>;
+  listeners: Set<(detail: {
+    kind: "antigravity" | "gemini-web";
+    provider: string;
+    accountId: string | null;
+    context: "agent" | "draft" | "new-workspace" | "default";
+    preserveDraftOverride?: boolean;
+  }) => void>;
+}
+
+const ACCOUNT_BUS_KEY = Symbol.for("antigravitly.accountEvents.v1");
+
+function getCrossPluginAccountBus(): CrossPluginAccountBus {
+  const host = globalThis as Record<symbol, CrossPluginAccountBus | undefined>;
+  let bus = host[ACCOUNT_BUS_KEY];
+  if (!bus) {
+    bus = { selectedByKind: {}, listeners: new Set() };
+    host[ACCOUNT_BUS_KEY] = bus;
+  }
+  return bus;
+}
+
 export function broadcastAccountSelection(detail: {
   kind: "antigravity" | "gemini-web";
   provider: string;
@@ -82,6 +107,24 @@ export function broadcastAccountSelection(detail: {
   context: "agent" | "draft" | "new-workspace" | "default";
   preserveDraftOverride?: boolean;
 }): void {
+  const bus = getCrossPluginAccountBus();
+  if (detail.context === "draft" || detail.context === "new-workspace") {
+    if (detail.accountId) {
+      bus.selectedByKind[detail.kind] = detail.accountId;
+    } else {
+      delete bus.selectedByKind[detail.kind];
+    }
+  } else if (detail.context === "default" && !detail.preserveDraftOverride) {
+    delete bus.selectedByKind[detail.kind];
+  }
+  for (const listener of [...bus.listeners]) {
+    try {
+      listener(detail);
+    } catch {
+      // Ignore observer errors across plugins.
+    }
+  }
+
   const win = getWebWindow();
   if (!win) return;
   try {
@@ -198,33 +241,133 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     return () => win.removeEventListener?.("keydown", onKeyDown);
   }, [open, closePopover]);
 
+  useEffect(() => {
+    const bus = getCrossPluginAccountBus();
+    const onBusEvent = () => {
+      void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+    };
+    bus.listeners.add(onBusEvent);
+
+    const win = Platform.OS === "web" ? getWebWindow() : null;
+    if (win?.addEventListener && win?.removeEventListener) {
+      win.addEventListener("antigravitly:account-selected", onBusEvent);
+    }
+    return () => {
+      bus.listeners.delete(onBusEvent);
+      if (win?.removeEventListener) {
+        win.removeEventListener("antigravitly:account-selected", onBusEvent);
+      }
+    };
+  }, [queryClient]);
+
   const setDefaultMutation = useMutation({
     mutationFn: async (account: AccountSummary) => {
       setDefaultingId(account.id);
       if (isGeminiWeb) {
-        await setDefaultWeb({ id: account.id });
-      } else {
-        await setActiveAgy({ accountId: account.id });
+        const res = await setDefaultWeb({ id: account.id });
+        return {
+          account,
+          updatedAt: res.defaultAccountUpdatedAt ?? Date.now(),
+          activeAgyAccountId: undefined as string | null | undefined,
+        };
       }
-      return account;
+      const res = await setActiveAgy({ accountId: account.id });
+      return {
+        account,
+        updatedAt: res.activeAgyAccountUpdatedAt ?? Date.now(),
+        activeAgyAccountId: res.activeAgyAccountId,
+      };
     },
-    onSuccess: (account) => {
+    onSuccess: async ({ account, updatedAt, activeAgyAccountId }) => {
+      // Optimistically update the accounts cache so star, checkmark, and pill switch on frame 0.
+      queryClient.setQueryData(
+        ["antigravitly", "accounts"],
+        (
+          prev:
+            | {
+                accounts: AccountSummary[];
+                defaultAccountId: string | null;
+                defaultAccountUpdatedAt?: number;
+                activeAgyAccountId: string | null;
+                activeAgyAccountUpdatedAt?: number;
+              }
+            | undefined,
+        ) => {
+          if (!prev) return prev;
+          if (isGeminiWeb) {
+            return {
+              ...prev,
+              defaultAccountId: account.id,
+              defaultAccountUpdatedAt: Math.max(updatedAt, (prev.defaultAccountUpdatedAt ?? 0) + 1),
+              accounts: prev.accounts.map((acc) => ({
+                ...acc,
+                isDefault: acc.id === account.id,
+              })),
+            };
+          }
+          const nextActiveAgyId =
+            activeAgyAccountId !== undefined
+              ? activeAgyAccountId
+              : account.antigravity?.mode === "system"
+                ? null
+                : account.id;
+          return {
+            ...prev,
+            activeAgyAccountId: nextActiveAgyId,
+            activeAgyAccountUpdatedAt: Math.max(
+              updatedAt,
+              (prev.activeAgyAccountUpdatedAt ?? 0) + 1,
+            ),
+            accounts: prev.accounts.map((acc) =>
+              acc.antigravity
+                ? {
+                    ...acc,
+                    antigravity: {
+                      ...acc.antigravity,
+                      isActiveForAgy: acc.id === account.id,
+                    },
+                  }
+                : acc,
+            ),
+          };
+        },
+      );
+
+      // Auto-select the newly starred account on this composer by clearing any manual override.
+      const switchingToDifferent = selectedAccount && account.id !== selectedAccount.id;
+      const hasLastTurnMeta =
+        typeof composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY] === "string" &&
+        composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY].trim().length > 0;
+      const metaPatch: Record<string, string | null> = isGeminiWeb
+        ? {
+            [WEB_ACCOUNT_META_KEY]: null,
+            [WEB_ACCOUNT_SELECTED_AT_META_KEY]: null,
+          }
+        : {
+            [AGY_ACCOUNT_META_KEY]: null,
+            [AGY_ACCOUNT_SELECTED_AT_META_KEY]: null,
+          };
+      if (composer.context === "agent" && switchingToDifferent && selectedAccount && !hasLastTurnMeta) {
+        metaPatch[LAST_TURN_ACCOUNT_META_KEY] = selectedAccount.id;
+        metaPatch[isGeminiWeb ? LAST_TURN_WEB_ACCOUNT_META_KEY : LAST_TURN_AGY_ACCOUNT_META_KEY] =
+          selectedAccount.id;
+      }
+
+      try {
+        if (isGeminiHarness) {
+          await composer.setOptions({ accountId: account.id });
+        }
+        await composer.setMetadata(metaPatch);
+      } catch {
+        // Metadata clear is best-effort; updatedAt epoch already supersedes prior overrides.
+      }
+
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
-      const hasDraftOverride =
-        composer.context !== "agent" &&
-        Boolean(
-          isGeminiWeb
-            ? (isGeminiHarness && typeof composer.agent.options.accountId === "string" && composer.agent.options.accountId.trim()) ||
-              (typeof composer.agent.metadata[WEB_ACCOUNT_META_KEY] === "string" && composer.agent.metadata[WEB_ACCOUNT_META_KEY].trim())
-            : typeof composer.agent.metadata[AGY_ACCOUNT_META_KEY] === "string" &&
-              composer.agent.metadata[AGY_ACCOUNT_META_KEY].trim(),
-        );
       broadcastAccountSelection({
         kind: isAntigravity ? "antigravity" : "gemini-web",
         provider,
         accountId: account.id,
         context: "default",
-        preserveDraftOverride: hasDraftOverride,
       });
       toast.show(
         isGeminiWeb
@@ -381,6 +524,8 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
         accounts: data.accounts,
         defaultAccountId: data.defaultAccountId,
         activeAgyAccountId: data.activeAgyAccountId,
+        defaultAccountUpdatedAt: data.defaultAccountUpdatedAt ?? 0,
+        activeAgyAccountUpdatedAt: data.activeAgyAccountUpdatedAt ?? 0,
         metadata: composer.agent.metadata,
         optionAccountId,
       });
@@ -409,6 +554,8 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
       accounts: data.accounts,
       defaultAccountId: data.defaultAccountId,
       activeAgyAccountId: data.activeAgyAccountId,
+      defaultAccountUpdatedAt: data.defaultAccountUpdatedAt ?? 0,
+      activeAgyAccountUpdatedAt: data.activeAgyAccountUpdatedAt ?? 0,
       metadata: composer.agent.metadata,
     });
 
@@ -456,6 +603,7 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
   const selectedExpired = isGeminiWeb && !currentSelected.connected;
 
   function openPopoverFromTrigger() {
+    void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
     if (Platform.OS === "web" && !layout.compact && triggerRef.current) {
       triggerRef.current.measureInWindow((x, y, width, height) => {
         setAnchor({ x, y, width, height });
@@ -479,9 +627,15 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     const hasLastTurnMeta =
       typeof composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY] === "string" &&
       composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY].trim().length > 0;
+    const serverEpoch = isGeminiWeb
+      ? (data?.defaultAccountUpdatedAt ?? 0)
+      : (data?.activeAgyAccountUpdatedAt ?? 0);
+    const selectedAt = Math.max(Date.now(), serverEpoch + 1);
     // Seed lastTurnAccountId before the first account switch on an existing chat so Forkly invalidates warm cache immediately.
-    const metaPatch: Record<string, string> = {
+    const metaPatch: Record<string, string | number> = {
       [isGeminiWeb ? WEB_ACCOUNT_META_KEY : AGY_ACCOUNT_META_KEY]: row.account.id,
+      [isGeminiWeb ? WEB_ACCOUNT_SELECTED_AT_META_KEY : AGY_ACCOUNT_SELECTED_AT_META_KEY]:
+        selectedAt,
     };
     if (composer.context === "agent" && switchingToDifferent && !hasLastTurnMeta) {
       metaPatch[LAST_TURN_ACCOUNT_META_KEY] = currentSelected.id;
@@ -500,7 +654,7 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
       } else {
         await composer.setMetadata(metaPatch);
         if (composer.context === "agent" && switchingToDifferent) {
-          void syncAgyAccountSwitch({}).catch(() => {});
+          await syncAgyAccountSwitch({}).catch(() => {});
         }
       }
       broadcastAccountSelection({
@@ -621,11 +775,11 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
                         ? `${row.label} is the default account`
                         : `Set ${row.label} as default`
                     }
-                    disabled={row.isDefault || !row.connected || isDefaulting}
+                    disabled={(row.isDefault && row.isSelected) || !row.connected || isDefaulting}
                     hitSlop={4}
                     onPress={(e) => {
                       e.stopPropagation();
-                      if (!row.isDefault && row.connected) {
+                      if ((!row.isDefault || !row.isSelected) && row.connected) {
                         setDefaultMutation.mutate(row.account);
                       }
                     }}
