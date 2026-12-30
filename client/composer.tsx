@@ -260,9 +260,83 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     };
   }, [queryClient]);
 
+  type AccountsQueryData = {
+    accounts: AccountSummary[];
+    defaultAccountId: string | null;
+    defaultAccountUpdatedAt?: number;
+    activeAgyAccountId: string | null;
+    activeAgyAccountUpdatedAt?: number;
+  };
+
+  const applyDefaultToAccountsCache = useCallback(
+    (
+      prev: AccountsQueryData | undefined,
+      account: AccountSummary,
+      updatedAt: number,
+      activeAgyAccountId?: string | null,
+    ): AccountsQueryData | undefined => {
+      if (!prev) return prev;
+      if (isGeminiWeb) {
+        return {
+          ...prev,
+          defaultAccountId: account.id,
+          defaultAccountUpdatedAt: Math.max(updatedAt, (prev.defaultAccountUpdatedAt ?? 0) + 1),
+          accounts: prev.accounts.map((acc) => ({
+            ...acc,
+            isDefault: acc.id === account.id,
+          })),
+        };
+      }
+      const nextActiveAgyId =
+        activeAgyAccountId !== undefined
+          ? activeAgyAccountId
+          : account.antigravity?.mode === "system"
+            ? null
+            : account.id;
+      return {
+        ...prev,
+        activeAgyAccountId: nextActiveAgyId,
+        activeAgyAccountUpdatedAt: Math.max(
+          updatedAt,
+          (prev.activeAgyAccountUpdatedAt ?? 0) + 1,
+        ),
+        accounts: prev.accounts.map((acc) =>
+          acc.antigravity
+            ? {
+                ...acc,
+                antigravity: {
+                  ...acc.antigravity,
+                  isActiveForAgy: acc.id === account.id,
+                },
+              }
+            : acc,
+        ),
+      };
+    },
+    [isGeminiWeb],
+  );
+
   const setDefaultMutation = useMutation({
-    mutationFn: async (account: AccountSummary) => {
+    onMutate: async (account: AccountSummary) => {
       setDefaultingId(account.id);
+      await queryClient.cancelQueries({ queryKey: ["antigravitly", "accounts"] });
+      const previousAccounts = queryClient.getQueryData<AccountsQueryData>([
+        "antigravitly",
+        "accounts",
+      ]);
+      const prevSelectedAt = Number(
+        composer.agent.metadata[
+          isGeminiWeb ? WEB_ACCOUNT_SELECTED_AT_META_KEY : AGY_ACCOUNT_SELECTED_AT_META_KEY
+        ] ?? 0,
+      );
+      const optimisticEpoch = Math.max(Date.now(), Number.isFinite(prevSelectedAt) ? prevSelectedAt + 1 : 1);
+      // Flip star, checkmark, and input-bar pill immediately on frame 0 with rollback on RPC error.
+      queryClient.setQueryData<AccountsQueryData>(["antigravitly", "accounts"], (prev) =>
+        applyDefaultToAccountsCache(prev, account, optimisticEpoch),
+      );
+      return { previousAccounts, previousSelectedId: selectedAccount?.id ?? null };
+    },
+    mutationFn: async (account: AccountSummary) => {
       if (isGeminiWeb) {
         const res = await setDefaultWeb({ id: account.id });
         return {
@@ -278,63 +352,22 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
         activeAgyAccountId: res.activeAgyAccountId,
       };
     },
-    onSuccess: async ({ account, updatedAt, activeAgyAccountId }) => {
-      // Optimistically update the accounts cache so star, checkmark, and pill switch on frame 0.
-      queryClient.setQueryData(
-        ["antigravitly", "accounts"],
-        (
-          prev:
-            | {
-                accounts: AccountSummary[];
-                defaultAccountId: string | null;
-                defaultAccountUpdatedAt?: number;
-                activeAgyAccountId: string | null;
-                activeAgyAccountUpdatedAt?: number;
-              }
-            | undefined,
-        ) => {
-          if (!prev) return prev;
-          if (isGeminiWeb) {
-            return {
-              ...prev,
-              defaultAccountId: account.id,
-              defaultAccountUpdatedAt: Math.max(updatedAt, (prev.defaultAccountUpdatedAt ?? 0) + 1),
-              accounts: prev.accounts.map((acc) => ({
-                ...acc,
-                isDefault: acc.id === account.id,
-              })),
-            };
-          }
-          const nextActiveAgyId =
-            activeAgyAccountId !== undefined
-              ? activeAgyAccountId
-              : account.antigravity?.mode === "system"
-                ? null
-                : account.id;
-          return {
-            ...prev,
-            activeAgyAccountId: nextActiveAgyId,
-            activeAgyAccountUpdatedAt: Math.max(
-              updatedAt,
-              (prev.activeAgyAccountUpdatedAt ?? 0) + 1,
-            ),
-            accounts: prev.accounts.map((acc) =>
-              acc.antigravity
-                ? {
-                    ...acc,
-                    antigravity: {
-                      ...acc.antigravity,
-                      isActiveForAgy: acc.id === account.id,
-                    },
-                  }
-                : acc,
-            ),
-          };
-        },
+    onSuccess: ({ account, updatedAt, activeAgyAccountId }, _vars, context) => {
+      queryClient.setQueryData<AccountsQueryData>(["antigravitly", "accounts"], (prev) =>
+        applyDefaultToAccountsCache(prev, account, updatedAt, activeAgyAccountId),
       );
 
-      // Auto-select the newly starred account on this composer by clearing any manual override.
-      const switchingToDifferent = selectedAccount && account.id !== selectedAccount.id;
+      // Broadcast right after server persistence so Forkly fetches fresh quota immediately.
+      broadcastAccountSelection({
+        kind: isAntigravity ? "antigravity" : "gemini-web",
+        provider,
+        accountId: account.id,
+        context: "default",
+      });
+
+      // Clear local composer override metadata in background (updatedAt already supersedes it).
+      const prevSelectedId = context?.previousSelectedId ?? null;
+      const switchingToDifferent = Boolean(prevSelectedId && account.id !== prevSelectedId);
       const hasLastTurnMeta =
         typeof composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY] === "string" &&
         composer.agent.metadata[LAST_TURN_ACCOUNT_META_KEY].trim().length > 0;
@@ -347,28 +380,18 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
             [AGY_ACCOUNT_META_KEY]: null,
             [AGY_ACCOUNT_SELECTED_AT_META_KEY]: null,
           };
-      if (composer.context === "agent" && switchingToDifferent && selectedAccount && !hasLastTurnMeta) {
-        metaPatch[LAST_TURN_ACCOUNT_META_KEY] = selectedAccount.id;
+      if (composer.context === "agent" && switchingToDifferent && prevSelectedId && !hasLastTurnMeta) {
+        metaPatch[LAST_TURN_ACCOUNT_META_KEY] = prevSelectedId;
         metaPatch[isGeminiWeb ? LAST_TURN_WEB_ACCOUNT_META_KEY : LAST_TURN_AGY_ACCOUNT_META_KEY] =
-          selectedAccount.id;
+          prevSelectedId;
       }
 
-      try {
-        if (isGeminiHarness) {
-          await composer.setOptions({ accountId: account.id });
-        }
-        await composer.setMetadata(metaPatch);
-      } catch {
-        // Metadata clear is best-effort; updatedAt epoch already supersedes prior overrides.
-      }
+      void Promise.allSettled([
+        isGeminiHarness ? composer.setOptions({ accountId: account.id }) : Promise.resolve(),
+        composer.setMetadata(metaPatch),
+      ]);
 
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
-      broadcastAccountSelection({
-        kind: isAntigravity ? "antigravity" : "gemini-web",
-        provider,
-        accountId: account.id,
-        context: "default",
-      });
       toast.show(
         isGeminiWeb
           ? `${account.label} is now the default Gemini account.`
@@ -376,7 +399,12 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
         { variant: "success" },
       );
     },
-    onError: (err) => toast.error(cleanRpcError(err)),
+    onError: (err, _account, context) => {
+      if (context?.previousAccounts) {
+        queryClient.setQueryData(["antigravitly", "accounts"], context.previousAccounts);
+      }
+      toast.error(cleanRpcError(err));
+    },
     onSettled: () => setDefaultingId(null),
   });
 
@@ -646,15 +674,18 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     closePopover();
     try {
       if (isGeminiHarness) {
-        await composer.setOptions({ accountId: row.account.id });
-        await composer.setMetadata(metaPatch);
+        await Promise.all([
+          composer.setOptions({ accountId: row.account.id }),
+          composer.setMetadata(metaPatch),
+        ]);
       } else if (isGatewayGemini) {
-        await selectGatewayAccount({ accountId: row.account.id });
         await composer.setMetadata(metaPatch);
+        void selectGatewayAccount({ accountId: row.account.id }).catch(() => {});
       } else {
         await composer.setMetadata(metaPatch);
         if (composer.context === "agent" && switchingToDifferent) {
-          await syncAgyAccountSwitch({}).catch(() => {});
+          // Reload idle agy process in background so pill & quota popover update without waiting.
+          void syncAgyAccountSwitch({}).catch(() => {});
         }
       }
       broadcastAccountSelection({
@@ -792,15 +823,11 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
                       },
                     ]}
                   >
-                    {isDefaulting ? (
-                      <ActivityIndicator size="small" color={colors.accent} />
-                    ) : (
-                      <Icon
-                        name="Star"
-                        size={13.5}
-                        color={row.isDefault ? colors.accent : colors.foregroundMuted}
-                      />
-                    )}
+                    <Icon
+                      name="Star"
+                      size={13.5}
+                      color={row.isDefault ? colors.accent : colors.foregroundMuted}
+                    />
                   </Pressable>
 
                   <Pressable

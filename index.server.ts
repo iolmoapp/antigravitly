@@ -947,26 +947,33 @@ export default function contribute(server: PluginServerContext) {
     const defaultAccountId = await accounts.setDefault(id, maxSelectedAt + 1);
     const updatedSettings = await settingsStore.read();
 
-    // Clear prior manual Gemini Web overrides on active sessions so every open tab immediately
-    // switches to the newly starred default (scheduled sends pin their own account on fire).
+    // Clear prior manual Gemini Web overrides on active sessions in parallel so every open tab
+    // immediately switches to the newly starred default (scheduled sends pin on fire).
+    const clears: Promise<unknown>[] = [];
     for (const entry of activeEntries) {
       const meta = entry.agent.metadata ?? {};
       if (
         typeof meta[WEB_ACCOUNT_META_KEY] === "string" ||
         meta[WEB_ACCOUNT_SELECTED_AT_META_KEY] !== undefined
       ) {
-        await paseo.agents
-          .ref(entry.agent.id)
-          .setMetadata({
-            [WEB_ACCOUNT_META_KEY]: null,
-            [WEB_ACCOUNT_SELECTED_AT_META_KEY]: null,
-          })
-          .catch(() => {});
+        clears.push(
+          paseo.agents
+            .ref(entry.agent.id)
+            .setMetadata({
+              [WEB_ACCOUNT_META_KEY]: null,
+              [WEB_ACCOUNT_SELECTED_AT_META_KEY]: null,
+            })
+            .catch(() => {}),
+        );
       }
+    }
+    if (clears.length > 0) {
+      await Promise.allSettled(clears);
     }
 
     await provider.applyDefaultAccount(defaultAccountId).catch(() => {});
-    await gateway.syncAccountCredentialsById(defaultAccountId).catch(() => {});
+    // Sync loopback gateway credentials in background so starring never stalls the composer UI.
+    void gateway.syncAccountCredentialsById(defaultAccountId).catch(() => {});
     return {
       defaultAccountId,
       defaultAccountUpdatedAt: updatedSettings.defaultAccountUpdatedAt,
@@ -1169,7 +1176,7 @@ export default function contribute(server: PluginServerContext) {
     return antigravity.getUsage(account, { force });
   });
 
-  async function syncAllAgyAgentsToEffectiveAccounts(paseo: {
+  type ActiveAgentSyncClient = {
     agents: {
       list: (opts: { scope: "active" }) => Promise<{
         entries?: Array<{
@@ -1183,42 +1190,127 @@ export default function contribute(server: PluginServerContext) {
       }>;
       ref: (id: string) => { reload: () => Promise<unknown> };
     };
-  }): Promise<number> {
-    const [listRes, settings] = await Promise.all([
-      paseo.agents.list({ scope: "active" }).catch(() => null),
+  };
+
+  type ActiveAgentSyncEntry = {
+    agent: {
+      id: string;
+      provider: string;
+      status: string;
+      metadata?: Record<string, unknown>;
+    };
+  };
+
+  async function syncAllAgyAgentsToEffectiveAccounts(
+    paseo: ActiveAgentSyncClient,
+    options?: { preloadedEntries?: readonly ActiveAgentSyncEntry[] },
+  ): Promise<number> {
+    const [entries, { accounts: all }, settings] = await Promise.all([
+      options?.preloadedEntries
+        ? Promise.resolve(options.preloadedEntries)
+        : paseo.agents
+            .list({ scope: "active" })
+            .then((res) => res?.entries ?? [])
+            .catch(() => [] as ActiveAgentSyncEntry[]),
+      accounts.list(),
       settingsStore.read(),
     ]);
-    const agyAgents = (listRes?.entries ?? [])
+    const agyAgents = entries
       .map((entry) => entry.agent)
       .filter((a) => a.provider === "antigravity" && a.status !== "closed");
-    let reloadedCount = 0;
+    if (agyAgents.length === 0) return 0;
+
+    // Resolve account links once per sync pass instead of repeating per active agent.
+    const links = await Promise.all(all.map((acc) => antigravity.resolveLinkForAccount(acc)));
+    const linkById = new Map(all.map((acc, idx) => [acc.id, links[idx]!]));
+    const systemAgyId = all.find((acc) => {
+      const l = linkById.get(acc.id);
+      return l?.mode === "system" && l.connected;
+    })?.id ?? null;
+    const firstConnectedId = all.find((acc) => linkById.get(acc.id)?.connected)?.id ?? null;
+
+    const resolveDesired = (manualId: string | null): string | null => {
+      for (const candidate of [manualId, settings.activeAgyAccountId]) {
+        const clean = (candidate ?? "").trim();
+        if (clean && linkById.get(clean)?.connected) return clean;
+      }
+      return systemAgyId ?? firstConnectedId;
+    };
+
+    const reloadTasks: Array<Promise<boolean>> = [];
     for (const agent of agyAgents) {
       const manualId = resolveManualSessionAccountId({
         kind: "antigravity",
         metadata: agent.metadata,
         defaultUpdatedAt: settings.activeAgyAccountUpdatedAt,
       });
-      const desiredId = await resolveEffectiveAgyAccountId(manualId);
+      const desiredId = resolveDesired(manualId);
+      if (!desiredId) continue;
+
       const existingRunning =
         typeof agent.metadata?.[RUNNING_AGY_ACCOUNT_META_KEY] === "string"
           ? agent.metadata[RUNNING_AGY_ACCOUNT_META_KEY].trim()
           : "";
-      const runningId = await detectLiveAgySessionAccountId(agent.id, existingRunning);
-      if (!desiredId || !runningId) continue;
-      if (runningId === desiredId) continue;
+      const runningId =
+        activeAgyAccountByAgentId.get(agent.id) ||
+        (await antigravity.detectSessionGeminiAccountId(agent.id)) ||
+        existingRunning ||
+        systemAgyId;
+      if (!runningId || runningId === desiredId) continue;
+
       if (agent.status === "running") {
         pendingAgyReloadAgentIds.add(agent.id);
       } else {
-        await paseo.agents.ref(agent.id).reload().catch(() => {});
-        reloadedCount += 1;
+        reloadTasks.push(
+          paseo.agents
+            .ref(agent.id)
+            .reload()
+            .then(() => true)
+            .catch(() => false),
+        );
       }
     }
-    return reloadedCount;
+
+    if (reloadTasks.length === 0) return 0;
+    const results = await Promise.all(reloadTasks);
+    return results.filter(Boolean).length;
+  }
+
+  // Serializes background agy reloads after star clicks so rapid switching never races while
+  // letting agySetActiveAccountRpc return immediately (~20ms instead of waiting 4s for agy acp respawn).
+  let backgroundAgySyncInFlight: Promise<void> | null = null;
+  let backgroundAgySyncQueued: ActiveAgentSyncClient | null = null;
+
+  function scheduleBackgroundAgySync(
+    paseo: ActiveAgentSyncClient,
+    preloadedEntries?: readonly ActiveAgentSyncEntry[],
+  ): void {
+    if (backgroundAgySyncInFlight) {
+      backgroundAgySyncQueued = paseo;
+      return;
+    }
+    const run = (client: ActiveAgentSyncClient, entries?: readonly ActiveAgentSyncEntry[]) => {
+      const job = syncAllAgyAgentsToEffectiveAccounts(client, { preloadedEntries: entries })
+        .catch(() => 0)
+        .then(() => {
+          if (backgroundAgySyncInFlight === job) {
+            backgroundAgySyncInFlight = null;
+          }
+          const next = backgroundAgySyncQueued;
+          if (next) {
+            backgroundAgySyncQueued = null;
+            run(next);
+          }
+        });
+      backgroundAgySyncInFlight = job;
+    };
+    run(paseo, preloadedEntries);
   }
 
   server.handle(agySetActiveAccountRpc, async ({ accountId }, { paseo }) => {
-    const [currentSettings, listRes] = await Promise.all([
+    const [currentSettings, { accounts: allAccounts }, listRes] = await Promise.all([
       settingsStore.read(),
+      accounts.list(),
       paseo.agents.list({ scope: "active" }).catch(() => null),
     ]);
     const activeEntries = listRes?.entries ?? [];
@@ -1235,7 +1327,10 @@ export default function contribute(server: PluginServerContext) {
 
     let nextValue: string | null = null;
     if (accountId !== null) {
-      const account = await requireAccountById(accountId);
+      const account = allAccounts.find((a) => a.id === accountId);
+      if (!account) {
+        throw new AntigravitlyError("ACCOUNT_NOT_FOUND", "Account not found.");
+      }
       const link = await antigravity.resolveLinkForAccount(account);
       if (!link.connected) {
         throw new AntigravitlyError(
@@ -1257,25 +1352,39 @@ export default function contribute(server: PluginServerContext) {
       });
     }
 
-    // Clear prior manual Antigravity overrides on active sessions so every open tab immediately
-    // switches to the newly starred default (scheduled sends pin their own account on fire).
+    // Clear prior manual Antigravity overrides on active sessions in parallel so every open tab
+    // immediately follows the newly starred default (scheduled sends pin their own account on fire).
+    const clearedEntries: ActiveAgentSyncEntry[] = [];
+    const clears: Promise<unknown>[] = [];
     for (const entry of activeEntries) {
       const meta = entry.agent.metadata ?? {};
-      if (
+      const hasManual =
         typeof meta[AGY_ACCOUNT_META_KEY] === "string" ||
-        meta[AGY_ACCOUNT_SELECTED_AT_META_KEY] !== undefined
-      ) {
-        await paseo.agents
-          .ref(entry.agent.id)
-          .setMetadata({
-            [AGY_ACCOUNT_META_KEY]: null,
-            [AGY_ACCOUNT_SELECTED_AT_META_KEY]: null,
-          })
-          .catch(() => {});
+        meta[AGY_ACCOUNT_SELECTED_AT_META_KEY] !== undefined;
+      if (hasManual) {
+        clears.push(
+          paseo.agents
+            .ref(entry.agent.id)
+            .setMetadata({
+              [AGY_ACCOUNT_META_KEY]: null,
+              [AGY_ACCOUNT_SELECTED_AT_META_KEY]: null,
+            })
+            .catch(() => {}),
+        );
+        const nextMeta = { ...meta };
+        delete nextMeta[AGY_ACCOUNT_META_KEY];
+        delete nextMeta[AGY_ACCOUNT_SELECTED_AT_META_KEY];
+        clearedEntries.push({ agent: { ...entry.agent, metadata: nextMeta } });
+      } else {
+        clearedEntries.push(entry);
       }
     }
+    if (clears.length > 0) {
+      await Promise.allSettled(clears);
+    }
 
-    await syncAllAgyAgentsToEffectiveAccounts(paseo).catch(() => {});
+    // Kick off idle agy agent reloads immediately without blocking the UI RPC on 2–4s agy acp respawns.
+    scheduleBackgroundAgySync(paseo, clearedEntries);
     return {
       activeAgyAccountId: nextValue,
       activeAgyAccountUpdatedAt: nextUpdatedAt,

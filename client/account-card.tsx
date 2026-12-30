@@ -353,7 +353,30 @@ export function AccountCard({
     onError: (err) => setCardError(cleanRpcError(err)),
   });
 
+  type AccountsCachePayload = {
+    accounts: AccountSummary[];
+    defaultAccountId: string | null;
+    defaultAccountUpdatedAt?: number;
+    activeAgyAccountId: string | null;
+    activeAgyAccountUpdatedAt?: number;
+  };
+
   const setDefaultMutation = useMutation({
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["antigravitly", "accounts"] });
+      const prev = queryClient.getQueryData<AccountsCachePayload>(["antigravitly", "accounts"]);
+      queryClient.setQueryData<AccountsCachePayload>(["antigravitly", "accounts"], (cur) =>
+        cur
+          ? {
+              ...cur,
+              defaultAccountId: account.id,
+              defaultAccountUpdatedAt: Math.max(Date.now(), (cur.defaultAccountUpdatedAt ?? 0) + 1),
+              accounts: cur.accounts.map((a) => ({ ...a, isDefault: a.id === account.id })),
+            }
+          : cur,
+      );
+      return { prev };
+    },
     mutationFn: () => setDefault({ id: account.id }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
@@ -368,7 +391,10 @@ export function AccountCard({
       });
       onChanged();
     },
-    onError: (err) => setCardError(cleanRpcError(err)),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(["antigravitly", "accounts"], ctx.prev);
+      setCardError(cleanRpcError(err));
+    },
   });
 
   const updateMutation = useMutation({
@@ -467,6 +493,29 @@ export function AccountCard({
   });
 
   const agySetActiveMut = useMutation({
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["antigravitly", "accounts"] });
+      const prev = queryClient.getQueryData<AccountsCachePayload>(["antigravitly", "accounts"]);
+      const nextActiveAgyId = account.antigravity?.mode === "system" ? null : account.id;
+      queryClient.setQueryData<AccountsCachePayload>(["antigravitly", "accounts"], (cur) =>
+        cur
+          ? {
+              ...cur,
+              activeAgyAccountId: nextActiveAgyId,
+              activeAgyAccountUpdatedAt: Math.max(
+                Date.now(),
+                (cur.activeAgyAccountUpdatedAt ?? 0) + 1,
+              ),
+              accounts: cur.accounts.map((a) =>
+                a.antigravity
+                  ? { ...a, antigravity: { ...a.antigravity, isActiveForAgy: a.id === account.id } }
+                  : a,
+              ),
+            }
+          : cur,
+      );
+      return { prev };
+    },
     mutationFn: () => setActiveAgy({ accountId: account.id }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
@@ -481,7 +530,10 @@ export function AccountCard({
       });
       onChanged();
     },
-    onError: (err) => setCardError(cleanRpcError(err)),
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(["antigravitly", "accounts"], ctx.prev);
+      setCardError(cleanRpcError(err));
+    },
   });
 
   const isBusy =

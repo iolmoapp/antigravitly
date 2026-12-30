@@ -574,8 +574,19 @@ export function createAntigravityManager(
   }
 
   async function getSystemSignedInEmail(force = false): Promise<string | null> {
-    if (!force && systemStatusCache && systemStatusCache.expiresAt > Date.now()) {
-      return systemStatusCache.email;
+    if (!force && systemStatusCache) {
+      if (systemStatusCache.expiresAt > Date.now()) {
+        return systemStatusCache.email;
+      }
+      // Stale-while-revalidate: never block account switching/listing on a 200ms–3s agy CLI spawn.
+      if (systemStatusCache.email) {
+        systemStatusCache = {
+          email: systemStatusCache.email,
+          expiresAt: Date.now() + SYSTEM_EMAIL_FALLBACK_TTL_MS,
+        };
+        void refreshSystemSignedInEmailLive().catch(() => {});
+        return systemStatusCache.email;
+      }
     }
     if (!force && systemStatusInFlight) {
       return systemStatusInFlight;
@@ -602,13 +613,20 @@ export function createAntigravityManager(
       return null;
     }
     const cached = isolatedEmailCache.get(accountId);
-    if (
-      !force &&
-      cached &&
-      cached.tokenMtimeMs === tokenMtimeMs &&
-      Date.now() - cached.checkedAt < 5 * 60_000
-    ) {
-      return cached.email;
+    if (!force && cached && cached.tokenMtimeMs === tokenMtimeMs) {
+      if (Date.now() - cached.checkedAt < 5 * 60_000) {
+        return cached.email;
+      }
+      if (cached.email) {
+        // Token file unchanged: return verified email immediately and revalidate in background.
+        isolatedEmailCache.set(accountId, {
+          email: cached.email,
+          checkedAt: Date.now(),
+          tokenMtimeMs,
+        });
+        void getIsolatedSignedInEmail(accountId, true).catch(() => {});
+        return cached.email;
+      }
     }
     if (!force) {
       // Fast path on daemon startup: reuse persisted verified email while token file exists so
