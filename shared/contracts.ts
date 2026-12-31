@@ -813,6 +813,7 @@ export const agyHostUsageMetaRpc = defineRpc({
   name: "agy.host-usage-meta",
   input: z.object({}),
   output: z.object({
+    serverId: z.string().optional(),
     hostAgyEmail: z.string().nullable(),
     accountOrder: z.array(z.string()),
   }),

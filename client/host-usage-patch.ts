@@ -39,7 +39,8 @@ interface PatchedRuntimeState {
   handlers: Set<HostUsageHandler>;
 }
 
-const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v3");
+const PATCH_STATE_KEY = Symbol.for("antigravitly.hostUsagePatch.v4");
+const PREV_PATCH_STATE_KEYS = [Symbol.for("antigravitly.hostUsagePatch.v3")] as const;
 const MOUNT_SEQ_KEY = Symbol.for("antigravitly.hostUsagePatch.mountSeq");
 const EMPTY_META: HostUsageMeta = { hostAgyEmail: null, accountOrder: [] };
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000] as const;
@@ -83,10 +84,21 @@ export function setHostUsageMeta(serverId: string | null, nextRaw: HostUsageMeta
       metaByServerId.set(serverId, next);
       changed = true;
     }
-  }
-  if (!sameMeta(fallbackMeta, next) && (cleanEmail !== null || fallbackMeta.hostAgyEmail === null)) {
-    fallbackMeta = next;
-    changed = true;
+    // Only maintain single-host fallback when at most one host has registered metadata.
+    if (metaByServerId.size <= 1) {
+      if (!sameMeta(fallbackMeta, next) && (cleanEmail !== null || fallbackMeta.hostAgyEmail === null)) {
+        fallbackMeta = next;
+        changed = true;
+      }
+    } else if (fallbackMeta.hostAgyEmail !== null || fallbackMeta.accountOrder.length > 0) {
+      fallbackMeta = EMPTY_META;
+      changed = true;
+    }
+  } else if (metaByServerId.size === 0) {
+    if (!sameMeta(fallbackMeta, next) && (cleanEmail !== null || fallbackMeta.hostAgyEmail === null)) {
+      fallbackMeta = next;
+      changed = true;
+    }
   }
   if (changed) notifyMetaListeners();
 }
@@ -99,13 +111,22 @@ export function clearHostUsageMetaForTest(): void {
 
 export function getHostUsageMetaSnapshot(serverId?: string): HostUsageMeta {
   if (serverId) {
-    const exact = metaByServerId.get(serverId);
-    if (exact && exact.hostAgyEmail) return exact;
-    if (exact && !fallbackMeta.hostAgyEmail) return exact;
+    // Strictly isolate per-host metadata so another connected host's email never leaks here.
+    return metaByServerId.get(serverId) ?? EMPTY_META;
   }
-  if (fallbackMeta.hostAgyEmail) return fallbackMeta;
-  for (const entry of metaByServerId.values()) {
-    if (entry.hostAgyEmail) return entry;
+  if (metaByServerId.size === 1) {
+    const only = metaByServerId.values().next().value;
+    if (only) return only;
+  }
+  if (metaByServerId.size > 1) {
+    // Multiple hosts are connected and caller omitted serverId: avoid guessing a wrong host email,
+    // while still sharing accountOrder so array-level inference/ordering works safely.
+    for (const entry of metaByServerId.values()) {
+      if (entry.accountOrder.length > 0) {
+        return { hostAgyEmail: null, accountOrder: entry.accountOrder };
+      }
+    }
+    return EMPTY_META;
   }
   return fallbackMeta;
 }
@@ -175,6 +196,17 @@ export function installHostUsageJsxPatch(
     const origJsx = runtime.jsx;
     const origJsxs = runtime.jsxs;
     const handlers = new Set<HostUsageHandler>();
+    // Deactivate older hostUsagePatch wrappers (e.g. v1.0.19 on a second host) without rewinding
+    // origJsx so intervening plugins stay intact while preventing cross-host email stamping.
+    for (const prevKey of PREV_PATCH_STATE_KEYS) {
+      const prev = runtime[prevKey] as PatchedRuntimeState | undefined;
+      if (prev?.handlers && typeof prev.handlers.clear === "function") {
+        for (const prevHandler of prev.handlers) {
+          handlers.add(prevHandler);
+        }
+        prev.handlers.clear();
+      }
+    }
     const nextSeq =
       (typeof runtime[MOUNT_SEQ_KEY] === "number" ? (runtime[MOUNT_SEQ_KEY] as number) : 0) + 1;
     runtime[MOUNT_SEQ_KEY] = nextSeq;
@@ -297,6 +329,7 @@ export function installHostUsageJsxPatch(
 export function installHostUsagePatch(client: PluginClientContext): () => void {
   let disposed = false;
   let ownServerId: string | null = null;
+  let ownLastMeta: HostUsageMeta | null = null;
   let retryIndex = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlight = false;
@@ -328,10 +361,16 @@ export function installHostUsagePatch(client: PluginClientContext): () => void {
     try {
       const res = await client.rpc(agyHostUsageMetaRpc, {});
       if (disposed) return;
-      setHostUsageMeta(ownServerId, {
+      const resolvedServerId =
+        (typeof res.serverId === "string" && res.serverId.trim()) || ownServerId;
+      if (resolvedServerId && !ownServerId) {
+        ownServerId = resolvedServerId;
+      }
+      ownLastMeta = {
         hostAgyEmail: res.hostAgyEmail ?? null,
         accountOrder: res.accountOrder ?? [],
-      });
+      };
+      setHostUsageMeta(resolvedServerId, ownLastMeta);
       if (res.hostAgyEmail) {
         retryIndex = 0;
         clearRetryTimer();
@@ -357,9 +396,11 @@ export function installHostUsagePatch(client: PluginClientContext): () => void {
     .then((directory) => {
       if (disposed) return;
       ownServerId = directory.self.serverId;
-      const current = getHostUsageMetaSnapshot(ownServerId);
-      if (current.hostAgyEmail || current.accountOrder.length > 0) {
-        setHostUsageMeta(ownServerId, current);
+      // Only bind metadata fetched by THIS host's own RPC (never copy global fallbackMeta!).
+      if (ownLastMeta) {
+        setHostUsageMeta(ownServerId, ownLastMeta);
+      } else {
+        void fetchMeta(true);
       }
     })
     .catch(() => undefined);

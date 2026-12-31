@@ -286,7 +286,7 @@ function hasWrappedEmailLabel(value: unknown): boolean {
   return Boolean(normalized && normalized !== raw);
 }
 
-export function isUnlabeledHostAntigravityReportObj(value: unknown): value is AnyUsageReportLike {
+function isHostAntigravityReportObj(value: unknown): value is AnyUsageReportLike {
   if (!isAnyUsageReportObj(value)) return false;
   if (value.sourceId !== "antigravity") return false;
   if (
@@ -296,7 +296,25 @@ export function isUnlabeledHostAntigravityReportObj(value: unknown): value is An
   ) {
     return false;
   }
-  return readReportRawLabel(value) === null;
+  return true;
+}
+
+export function isUnlabeledHostAntigravityReportObj(value: unknown): value is AnyUsageReportLike {
+  return isHostAntigravityReportObj(value) && readReportRawLabel(value) === null;
+}
+
+function clearReportLabel(report: AnyUsageReportLike): AnyUsageReportLike {
+  if (isNativeUsageReportObj(report)) {
+    const acc =
+      report.account && typeof report.account === "object"
+        ? { ...(report.account as Record<string, unknown>) }
+        : {};
+    delete acc.label;
+    return { ...report, account: acc };
+  }
+  const next = { ...report };
+  delete next.accountLabel;
+  return next;
 }
 
 function isFlatUnlabeledHostAgyCardProps(props: Record<string, unknown>): boolean {
@@ -318,7 +336,7 @@ function isFlatUnlabeledHostAgyCardProps(props: Record<string, unknown>): boolea
 function arrayNeedsUsagePatchOrOrder(val: unknown[]): boolean {
   let managedCount = 0;
   for (const item of val) {
-    if (isUnlabeledHostAntigravityReportObj(item) || hasWrappedEmailLabel(item)) {
+    if (isHostAntigravityReportObj(item) || hasWrappedEmailLabel(item)) {
       return true;
     }
     if (isAntigravityOrGeminiReportObj(item)) {
@@ -340,7 +358,7 @@ function isReadyViewWithUsageReports(value: unknown): value is Record<string, un
 export function findHostAgyUsagePropMatch(
   props: Record<string, unknown>,
 ): HostUsagePropMatch | null {
-  if (isUnlabeledHostAntigravityReportObj(props) || hasWrappedEmailLabel(props)) {
+  if (isHostAntigravityReportObj(props) || hasWrappedEmailLabel(props)) {
     return { kind: "top" };
   }
   if ("view" in props && isReadyViewWithUsageReports(props.view)) {
@@ -349,7 +367,7 @@ export function findHostAgyUsagePropMatch(
   for (const key of SINGLE_REPORT_KEYS) {
     if (
       key in props &&
-      (isUnlabeledHostAntigravityReportObj(props[key]) || hasWrappedEmailLabel(props[key]))
+      (isHostAntigravityReportObj(props[key]) || hasWrappedEmailLabel(props[key]))
     ) {
       return { kind: "nested", key };
     }
@@ -387,13 +405,86 @@ export function propsHaveUnlabeledHostAgy(props: Record<string, unknown>): boole
   return isFlatUnlabeledHostAgyCardProps(props);
 }
 
-function normalizeSingleReport(item: unknown, hostLabel: string | null): unknown {
+/**
+ * Resolves a non-colliding email for the built-in host `antigravity` card when paired with
+ * isolated `antigravitly-agy-accounts` cards on the same host. Prevents stale or cross-host
+ * metadata (or an older bundle on another host) from ever stamping a duplicate email.
+ */
+function resolveSafeHostLabelForArray(
+  list: unknown[],
+  preferredHostLabel: string | null,
+  accountOrder: readonly string[],
+): { resolvedLabel: string | null; isolatedEmails: Set<string> } {
+  const isolatedEmails = new Set<string>();
+  const geminiEmails: string[] = [];
+
+  for (const item of list) {
+    if (!isAnyUsageReportObj(item)) continue;
+    const raw = readReportRawLabel(item);
+    if (!raw) continue;
+    const clean = extractEmailOnlyLabel(raw);
+    if (!clean) continue;
+    if (item.sourceId === "antigravitly-agy-accounts") {
+      isolatedEmails.add(canonicalizeGoogleEmail(clean));
+    } else if (item.sourceId === GEMINI_SOURCE_ID) {
+      geminiEmails.push(clean);
+    }
+  }
+
+  const normalizedPreferred = preferredHostLabel ? extractEmailOnlyLabel(preferredHostLabel) : "";
+  if (normalizedPreferred && !isolatedEmails.has(canonicalizeGoogleEmail(normalizedPreferred))) {
+    return { resolvedLabel: normalizedPreferred, isolatedEmails };
+  }
+
+  // Fallback inference: if accountOrder or Gemini cards list a unique email not already owned
+  // by an isolated Antigravity card, that email is unambiguously the host Antigravity account.
+  const remaining: string[] = [];
+  const seenRemaining = new Set<string>();
+  for (const candidate of [...accountOrder, ...geminiEmails]) {
+    const clean = extractEmailOnlyLabel(candidate);
+    if (!clean || !clean.includes("@")) continue;
+    const canonical = canonicalizeGoogleEmail(clean);
+    if (isolatedEmails.has(canonical) || seenRemaining.has(canonical)) continue;
+    seenRemaining.add(canonical);
+    remaining.push(clean);
+  }
+  if (remaining.length === 1) {
+    return { resolvedLabel: remaining[0]!, isolatedEmails };
+  }
+
+  return { resolvedLabel: null, isolatedEmails };
+}
+
+function normalizeSingleReport(
+  item: unknown,
+  hostLabel: string | null,
+  isolatedEmails?: ReadonlySet<string>,
+): unknown {
   if (!isAnyUsageReportObj(item)) return item;
-  if (isUnlabeledHostAntigravityReportObj(item)) {
-    if (!hostLabel) return item;
-    const normalizedLabel = extractEmailOnlyLabel(hostLabel);
-    if (!normalizedLabel) return item;
-    return withReportLabel(item, normalizedLabel);
+  if (isHostAntigravityReportObj(item)) {
+    const raw = readReportRawLabel(item);
+    const currentClean = raw ? extractEmailOnlyLabel(raw) : "";
+    const currentCollides = Boolean(
+      currentClean && isolatedEmails?.has(canonicalizeGoogleEmail(currentClean)),
+    );
+    const normalizedHost = hostLabel ? extractEmailOnlyLabel(hostLabel) : "";
+    const hostAllowed = Boolean(
+      normalizedHost && !isolatedEmails?.has(canonicalizeGoogleEmail(normalizedHost)),
+    );
+
+    if (!currentClean || currentCollides || (hostAllowed && currentClean !== normalizedHost)) {
+      if (hostAllowed) {
+        return raw === normalizedHost ? item : withReportLabel(item, normalizedHost);
+      }
+      if (currentCollides) {
+        return clearReportLabel(item);
+      }
+      return item;
+    }
+    if (raw && currentClean !== raw) {
+      return withReportLabel(item, currentClean);
+    }
+    return item;
   }
   if (hasWrappedEmailLabel(item)) {
     const raw = readReportRawLabel(item) ?? "";
@@ -409,9 +500,14 @@ function orderAndPatchReportArray(
   hostLabel: string | null,
   accountOrder: readonly string[],
 ): unknown[] {
+  const { resolvedLabel, isolatedEmails } = resolveSafeHostLabelForArray(
+    list,
+    hostLabel,
+    accountOrder,
+  );
   let changed = false;
   const normalized = list.map((item) => {
-    const next = normalizeSingleReport(item, hostLabel);
+    const next = normalizeSingleReport(item, resolvedLabel, isolatedEmails);
     if (next !== item) changed = true;
     return next;
   });

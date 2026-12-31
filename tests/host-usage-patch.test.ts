@@ -648,4 +648,60 @@ describe("System Antigravity email disk persistence & boot-timeout resilience", 
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("never leaks another host's email into host usage metadata and repairs duplicate host labels", () => {
+    const order = [
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ];
+    setHostUsageMeta("srv_mac", { hostAgyEmail: "iolmoapp@gmail.com", accountOrder: order });
+    setHostUsageMeta("srv_poco", {
+      hostAgyEmail: "info.adsvantedge@gmail.com",
+      accountOrder: order,
+    });
+
+    // Each serverId strictly resolves its own host email (never cross-contaminated by fallbackMeta).
+    expect(getHostUsageMetaSnapshot("srv_mac").hostAgyEmail).toBe("iolmoapp@gmail.com");
+    expect(getHostUsageMetaSnapshot("srv_poco").hostAgyEmail).toBe("info.adsvantedge@gmail.com");
+    // Unscoped lookup with multiple hosts returns null email (never guessing a wrong host) while keeping order.
+    expect(getHostUsageMetaSnapshot(undefined).hostAgyEmail).toBeNull();
+    expect(getHostUsageMetaSnapshot(undefined).accountOrder).toEqual(order);
+
+    // Even if a stale/older bundle stamped a duplicate email onto the host antigravity card,
+    // orderAndPatchReportArray infers the unique remaining account email and eliminates duplicates.
+    const dupView = {
+      serverId: "srv_mac",
+      view: {
+        kind: "ready",
+        reports: [
+          {
+            id: "antigravity:host",
+            sourceId: "antigravity",
+            account: { label: "info.adsvantedge@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+          {
+            id: "antigravitly-agy-accounts:info",
+            sourceId: "antigravitly-agy-accounts",
+            account: { label: "info.adsvantedge@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+          {
+            id: "antigravitly-agy-accounts:olmo",
+            sourceId: "antigravitly-agy-accounts",
+            account: { label: "olmopallaroni@gmail.com" },
+            report: { status: "available", windows: [] },
+          },
+        ],
+      },
+    };
+    const repaired = patchHostAgyUsageProps(dupView, "info.adsvantedge@gmail.com", order);
+    const reports = (repaired.view as { reports: Array<{ account?: { label?: string } }> }).reports;
+    expect(reports.map((r) => r.account?.label)).toEqual([
+      "info.adsvantedge@gmail.com",
+      "iolmoapp@gmail.com",
+      "olmopallaroni@gmail.com",
+    ]);
+  });
 });

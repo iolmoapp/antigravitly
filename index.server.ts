@@ -1403,6 +1403,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(agyHostUsageMetaRpc, async (_input, { paseo }) => {
     ensureRunningAccountsHydrated(paseo);
+    const { serverId } = resolveHostIdentityMeta();
     const [hostAgyEmail, { accounts: all }] = await Promise.all([
       antigravity.getSystemSignedInEmail().catch(() => null),
       accounts.list().catch(() => ({ accounts: [] as AccountSummary[], defaultAccountId: null })),
@@ -1411,6 +1412,7 @@ export default function contribute(server: PluginServerContext) {
       .map((acc) => acc.email.trim().toLowerCase())
       .filter((email) => email.includes("@"));
     return {
+      serverId,
       hostAgyEmail: hostAgyEmail ? hostAgyEmail.trim().toLowerCase() : null,
       accountOrder,
     };
