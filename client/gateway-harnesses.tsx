@@ -286,25 +286,35 @@ export function GatewayHarnessesSection({
   return (
     <View style={{ gap: compact ? 18 : 24 }}>
       {/* Local Gem Gateway Lifecycle */}
-      <SettingsSection
-        title="Local Gem Gateway (OpenAI-Compatible)"
-        trailing={compact ? undefined : gatewayBadge}
-      >
+      <SettingsSection title="Local Gem Gateway (OpenAI-Compatible)">
         <SettingsCard>
           <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
-            {compact && gatewayBadge ? (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {gatewayBadge}
-              </View>
-            ) : null}
             {sectionError ? (
               <CalloutBanner message={sectionError} tone="danger" theme={theme} />
             ) : null}
 
-            <View style={{ gap: 4 }}>
-              <Text style={{ color: colors.foreground, fontSize: sizes.base, fontWeight: "600" }}>
-                OpenAI Base URL: {gw?.openaiBaseUrl ?? "http://127.0.0.1:18080/v1"}
-              </Text>
+            <View style={{ gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <Text
+                  style={{
+                    color: colors.foreground,
+                    fontSize: sizes.base,
+                    fontWeight: "600",
+                    flexShrink: 1,
+                  }}
+                >
+                  OpenAI Base URL: {gw?.openaiBaseUrl ?? "http://127.0.0.1:18080/v1"}
+                </Text>
+                {gatewayBadge}
+              </View>
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
                 {gw?.running
                   ? `Active account: ${gw.boundAccountEmail ?? "Synced"} · ${gw.models.length} models · PID ${gw.pid ?? "n/a"}`
@@ -465,16 +475,11 @@ export function GatewayHarnessesSection({
       </SettingsSection>
 
       {/* Agentic Workflow Harnesses (Strictly OpenAI-compatible: Codex, Pi, OpenCode) */}
-      <SettingsSection
-        title="Agentic Workflow Harnesses"
-        trailing={compact ? undefined : syncSelectedButton}
-      >
+      <SettingsSection title="Agentic Workflow Harnesses">
         <View style={{ gap: 12 }}>
-          {compact ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              {syncSelectedButton}
-            </View>
-          ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {syncSelectedButton}
+          </View>
           <SettingsCard>
             <SettingsSwitch
               label="Auto-resync enabled harnesses on account or port change"

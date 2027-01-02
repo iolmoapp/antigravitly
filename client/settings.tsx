@@ -5,14 +5,12 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
-  SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
-  EFFORT_OPTIONS,
   UPDATABLE_TOOL_IDS,
   clearSessionHistoryRpc,
   ensureDepsRpc,
@@ -23,7 +21,6 @@ import {
   listAccountsRpc,
   updateSettingsRpc,
   updateToolsRpc,
-  type EffortOption,
   type HostPlatform,
   type InstallableToolId,
   type QuotaDisplayMode,
@@ -235,8 +232,6 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   const updateSettingsMutation = useMutation({
     mutationFn: (patch: {
       gemBinaryPath?: string;
-      defaultEffort?: EffortOption;
-      showThinking?: boolean;
       quotaDisplayMode?: QuotaDisplayMode;
     }) => saveSettings(patch),
     onSuccess: (res) => {
@@ -324,7 +319,7 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   );
 
   const accountHeaderActions = (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       <ActionButton
         label={quotaDisplayMode === "consumed" ? "Showing: Consumed" : "Showing: Remaining"}
         icon="Gauge"
@@ -348,15 +343,12 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
   );
 
   return (
-    <View style={{ gap: compact ? 18 : 24 }}>
+    <View style={{ gap: compact ? 18 : 24, paddingTop: 4 }}>
       {/* Step 1: Embedded gem Runtime, agy & Harness CLI Health + One-Click Updater */}
-      <SettingsSection
-        title="Runtime & CLI Health (agy + gem + harnesses)"
-        trailing={compact ? undefined : healthBadges}
-      >
+      <SettingsSection title="Runtime & CLI Health (agy + gem + harnesses)">
         <SettingsCard>
           <View style={{ padding: compact ? 12 : 16, gap: 12 }}>
-            {compact ? healthBadges : null}
+            {healthBadges}
             {envQuery.isPending ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
                 Checking embedded gem runtime, agy, and Pi CLI on the Paseo daemon host...
@@ -714,13 +706,10 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      {/* Step 2 & 3: Connected Google Accounts (Antigravity + Gemini Web) */}
-      <SettingsSection
-        title={`Connected Google Accounts (${connectedCount}/${accounts.length})`}
-        trailing={compact ? undefined : accountHeaderActions}
-      >
+      {/* Step 2 & 3: Connected Google Accounts (Antigravity + Gemini) */}
+      <SettingsSection title={`Connected Google Accounts (${connectedCount}/${accounts.length})`}>
         <View style={{ gap: 12 }}>
-          {compact ? accountHeaderActions : null}
+          {accountHeaderActions}
 
           {(hostPlatform === "other" || hostPlatform === "win32" || connectedCount < accounts.length) &&
           peerHostsWithAccounts.length > 0 ? (
@@ -757,6 +746,8 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               compact={compact}
               platform={hostPlatform}
               agyAvailable={Boolean(agyHealth?.available)}
+              persistentLoginSupported={Boolean(health?.persistentLoginSupported)}
+              persistentBrowserName={health?.persistentBrowserName ?? null}
               peerHosts={peerHostsWithAccounts}
               onImportFromPeer={(serverId) => importFromPeerMutation.mutateAsync(serverId)}
               onRequestInstallAgy={handleRequestInstallAgy}
@@ -813,6 +804,8 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
               quotaDisplayMode={quotaDisplayMode}
               agyAvailable={Boolean(agyHealth?.available)}
               agyChecking={envQuery.isPending}
+              persistentLoginSupported={Boolean(health?.persistentLoginSupported)}
+              persistentBrowserName={health?.persistentBrowserName ?? null}
               onRequestInstallAgy={handleRequestInstallAgy}
               onChanged={refreshAllAccounts}
             />
@@ -829,8 +822,8 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
         settings={settings}
       />
 
-      {/* Provider Defaults & Data Hygiene */}
-      <SettingsSection title="Provider Defaults & Privacy">
+      {/* Settings & Privacy (symmetric across Antigravity and Gemini) */}
+      <SettingsSection title="Preferences & Privacy">
         <SettingsCard>
           <SettingsSelect
             label="Quota Bar Display"
@@ -844,28 +837,6 @@ export function AntigravitlySettings({ theme, layout }: PluginSurfaceProps) {
             onValueChange={(value) =>
               updateSettingsMutation.mutate({ quotaDisplayMode: value as QuotaDisplayMode })
             }
-          />
-
-          <SettingsSelect
-            label="Default Thinking Effort"
-            hint="Default Gemini reasoning level (Low / Medium / High) for new Gemini sessions."
-            value={settings?.defaultEffort ?? "high"}
-            options={EFFORT_OPTIONS.map((opt) => ({
-              value: opt,
-              label: opt[0].toUpperCase() + opt.slice(1),
-            }))}
-            disabled={updateSettingsMutation.isPending}
-            onValueChange={(value) =>
-              updateSettingsMutation.mutate({ defaultEffort: value as EffortOption })
-            }
-          />
-
-          <SettingsSwitch
-            label="Show Reasoning Blocks"
-            hint="Stream Gemini thinking summaries into Paseo chat timelines when exposed by gem."
-            value={settings?.showThinking ?? true}
-            disabled={updateSettingsMutation.isPending}
-            onValueChange={(value) => updateSettingsMutation.mutate({ showThinking: value })}
           />
 
           <SettingsRow

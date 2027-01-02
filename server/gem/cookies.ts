@@ -241,19 +241,10 @@ async function queryCookieRowsSqlite(dbPath: string): Promise<RawCookieRow[]> {
   }
 }
 
-async function resolveBrowserCookiesDbPath(
-  browser: BrowserId,
+async function resolveCookiesDbInUserDataDir(
+  userDataDir: string,
   profileDir: string,
 ): Promise<string | null> {
-  const home = homedir();
-  const userDataDir =
-    process.platform === "darwin"
-      ? getMacBrowserSpec(browser, home)?.userDataDir ?? null
-      : process.platform === "linux"
-        ? getLinuxBrowserUserDataDir(browser, home)
-        : null;
-  if (!userDataDir) return null;
-
   const candidates = [
     join(userDataDir, profileDir, "Cookies"),
     join(userDataDir, profileDir, "Network", "Cookies"),
@@ -267,6 +258,88 @@ async function resolveBrowserCookiesDbPath(
     }
   }
   return null;
+}
+
+async function resolveBrowserCookiesDbPath(
+  browser: BrowserId,
+  profileDir: string,
+): Promise<string | null> {
+  const home = homedir();
+  const userDataDir =
+    process.platform === "darwin"
+      ? getMacBrowserSpec(browser, home)?.userDataDir ?? null
+      : process.platform === "linux"
+        ? getLinuxBrowserUserDataDir(browser, home)
+        : null;
+  if (!userDataDir) return null;
+  return resolveCookiesDbInUserDataDir(userDataDir, profileDir);
+}
+
+/**
+ * Extracts Google session cookies from an arbitrary Chromium `--user-data-dir` (such as an
+ * isolated persistent Gemini profile) on macOS/Linux without touching or locking the browser.
+ */
+export async function extractChromiumCookiesFromUserDataDir(
+  browser: BrowserId,
+  userDataDir: string,
+  profileDir = "Default",
+): Promise<{ cookie: string; health: CookieHealthSummary }> {
+  if (process.platform === "win32") {
+    throw new AntigravitlyError(
+      "APP_BOUND_ENCRYPTION",
+      "Direct SQLite cookie decryption is unavailable on Windows.",
+    );
+  }
+
+  const dbPath = await resolveCookiesDbInUserDataDir(userDataDir, profileDir);
+  if (!dbPath) {
+    throw new AntigravitlyError(
+      "BROWSER_PROFILE_MISMATCH",
+      `Cookies database not found in profile "${profileDir}".`,
+    );
+  }
+
+  const keys = await getDerivedChromiumKeys(browser);
+  if (!keys.v10 && !keys.v11) {
+    throw new AntigravitlyError(
+      "BROWSER_COOKIE_BLOCKED",
+      `Could not unlock ${browser}'s Safe Storage key from the OS keychain.`,
+    );
+  }
+
+  const tempDir = await mkdtemp(join(tmpdir(), "gem-cookies-"));
+  try {
+    const tempDb = join(tempDir, "Cookies");
+    await copyFile(dbPath, tempDb);
+    await copyFile(`${dbPath}-wal`, `${tempDb}-wal`).catch(() => {});
+    await copyFile(`${dbPath}-shm`, `${tempDb}-shm`).catch(() => {});
+
+    const rows = await queryCookieRowsSqlite(tempDb);
+    const jar = new Map<string, string>();
+    for (const row of rows) {
+      if (!row.name || jar.has(row.name)) continue;
+      let val = typeof row.value === "string" && row.value.trim() ? row.value.trim() : "";
+      if (!val && row.encrypted_value && row.encrypted_value.length > 0) {
+        val = decryptChromiumCookieValue(row.encrypted_value, row.host_key, keys) ?? "";
+      }
+      if (val && !/[\r\n\0]/.test(val)) {
+        jar.set(row.name, val);
+      }
+    }
+
+    const cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+    const health = checkCookieHealth(cookie);
+    if (!cookie || !health.signingOk) {
+      throw new AntigravitlyError(
+        "NO_SIGNED_IN_ACCOUNTS",
+        "No active Google session cookies were found in this profile yet.",
+      );
+    }
+
+    return { cookie, health };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export interface CookieHealthSummary {

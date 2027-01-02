@@ -67,6 +67,12 @@ export type HydratedModel = z.output<typeof hydratedModelSchema>;
 
 export const accountSourceSchema = z.discriminatedUnion("kind", [
   z.object({
+    kind: z.literal("persistent"),
+    browser: browserIdSchema,
+    browserName: z.string().min(1),
+    slot: slotIndexSchema,
+  }),
+  z.object({
     kind: z.literal("browser"),
     browser: browserIdSchema,
     browserName: z.string().min(1),
@@ -271,6 +277,8 @@ export const gemHealthSchema = z.object({
   source: z.enum(["embedded", "setting", "env", "standard", "path", "missing"]),
   platform: hostPlatformSchema,
   autoInstalled: z.boolean().optional(),
+  persistentLoginSupported: z.boolean().optional(),
+  persistentBrowserName: z.string().nullable().optional(),
   error: z.string().nullable(),
 });
 export type GemHealth = z.output<typeof gemHealthSchema>;
@@ -649,6 +657,52 @@ export const getAccountUsageRpc = defineRpc({
     force: z.boolean().optional(),
   }),
   output: webUsageSchema,
+});
+
+// Persistent isolated-profile Gemini sign-in RPCs (mirroring Antigravity's one-time sign-in)
+export const geminiStartLoginRpc = defineRpc({
+  name: "gemini.start-login",
+  input: z.object({
+    accountId: accountIdSchema.optional(),
+    label: z.string().trim().min(1).max(60).optional(),
+  }),
+  output: z.object({
+    sessionId: z.string().min(1),
+    status: z.enum(["waiting", "connected"]),
+    browserName: z.string().min(1),
+    account: accountSummarySchema.optional(),
+  }),
+});
+
+export const geminiLoginStatusRpc = defineRpc({
+  name: "gemini.login-status",
+  input: z.object({
+    sessionId: z.string().min(1).max(120),
+  }),
+  output: z.object({
+    status: z.enum(["waiting", "connected", "error", "canceled"]),
+    account: accountSummarySchema.optional(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const geminiCompleteLoginRpc = defineRpc({
+  name: "gemini.complete-login",
+  input: z.object({
+    sessionId: z.string().min(1).max(120),
+    label: z.string().trim().min(1).max(60).optional(),
+  }),
+  output: z.object({
+    account: accountSummarySchema,
+  }),
+});
+
+export const geminiCancelLoginRpc = defineRpc({
+  name: "gemini.cancel-login",
+  input: z.object({
+    sessionId: z.string().min(1).max(120),
+  }),
+  output: acceptedSchema,
 });
 
 // Antigravity (`agy`) multi-account RPCs (paired with each unified Google account)

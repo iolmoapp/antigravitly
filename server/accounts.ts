@@ -1,7 +1,8 @@
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, readdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { access, cp, readdir, readFile, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
   accountHealthSchema,
@@ -34,8 +35,15 @@ import {
 import { AntigravitlyError, toPublicDiagnostic } from "./errors";
 import {
   checkCookieHealth,
+  extractChromiumCookiesFromUserDataDir,
   extractChromiumGoogleCookies,
 } from "./gem/cookies";
+import {
+  launchPersistentLoginWindow,
+  refreshPersistentProfileCookies,
+  resolvePersistentChromiumBinary,
+  terminateBrowserGracefully,
+} from "./gem/persistent-profile";
 import {
   syncGeminiSessionState,
   type GemSessionState,
@@ -262,6 +270,11 @@ export interface ReconnectAccountResult {
 
 export interface AccountManagerDeps {
   extractChromiumGoogleCookies: typeof extractChromiumGoogleCookies;
+  extractChromiumCookiesFromUserDataDir: typeof extractChromiumCookiesFromUserDataDir;
+  resolvePersistentChromiumBinary: typeof resolvePersistentChromiumBinary;
+  launchPersistentLoginWindow: typeof launchPersistentLoginWindow;
+  refreshPersistentProfileCookies: typeof refreshPersistentProfileCookies;
+  terminateBrowserGracefully: typeof terminateBrowserGracefully;
   syncGeminiSessionState: typeof syncGeminiSessionState;
   probeSignedInSlots: typeof probeSignedInSlots;
   rotateGoogleCookies: typeof rotateGoogleCookies;
@@ -269,6 +282,38 @@ export interface AccountManagerDeps {
   launchBrowserProfileUrl: typeof launchBrowserProfileUrl;
   streamGemTurn: typeof streamGemTurn;
   usageReader: ReturnType<typeof createGeminiUsageReader>;
+}
+
+export interface PersistentGeminiLoginStartResult {
+  sessionId: string;
+  status: "waiting" | "connected";
+  browserName: string;
+  account?: AccountSummary;
+}
+
+export interface PersistentGeminiLoginStatusResult {
+  status: "waiting" | "connected" | "error" | "canceled";
+  account?: AccountSummary;
+  error?: string | null;
+}
+
+interface PendingPersistentGeminiLogin {
+  sessionId: string;
+  targetAccountId: string | null;
+  expectedEmail: string | null;
+  preferredLabel?: string;
+  browser: BrowserId;
+  browserName: string;
+  profileDir: string;
+  isStaging: boolean;
+  child: ChildProcess | null;
+  pollTimer: ReturnType<typeof setInterval> | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
+  status: "waiting" | "connected" | "error" | "canceled";
+  account?: AccountSummary;
+  error?: string | null;
+  finalizing: boolean;
+  completing: Promise<AccountSummary> | null;
 }
 
 export function createAccountManager(
@@ -280,6 +325,11 @@ export function createAccountManager(
   const lifetime = new AbortController();
   const deps: AccountManagerDeps = {
     extractChromiumGoogleCookies,
+    extractChromiumCookiesFromUserDataDir,
+    resolvePersistentChromiumBinary,
+    launchPersistentLoginWindow,
+    refreshPersistentProfileCookies,
+    terminateBrowserGracefully,
     syncGeminiSessionState,
     probeSignedInSlots,
     rotateGoogleCookies,
@@ -296,6 +346,7 @@ export function createAccountManager(
   const activeTurns = new Map<string, Set<AbortController>>();
   const profileScans = new Map<string, ProfileScanState>();
   const activeScanJobs = new Map<string, Promise<void>>();
+  const pendingPersistentLogins = new Map<string, PendingPersistentGeminiLogin>();
   const usageInFlight = new Map<string, Promise<WebUsageSummary>>();
   const usageCache = new Map<string, { value: WebUsageSummary; expiresAt: number }>();
   const autoRecoverInFlight = new Map<string, Promise<boolean>>();
@@ -304,7 +355,24 @@ export function createAccountManager(
   const changeListeners = new Set<() => void>();
   let closing = false;
   const AUTO_RECOVER_COOLDOWN_MS = 30_000;
-  const COOKIE_KEEPALIVE_INTERVAL_MS = 8 * 60 * 1000;
+  const COOKIE_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+  const NON_PERSISTENT_ROTATE_INTERVAL_MS = 15 * 60 * 1000;
+  const WAKE_GAP_THRESHOLD_MS = 12 * 60 * 1000;
+  let lastKeepaliveTickAt = Date.now();
+  let lastRotatePassAt = 0;
+
+  function geminiProfileDirForAccount(accountId: string): string {
+    return join(accountsRoot, accountId, "gemini-profile");
+  }
+
+  function hasActiveLoginForProfile(profileDir: string): boolean {
+    for (const pending of pendingPersistentLogins.values()) {
+      if (pending.status === "waiting" && pending.profileDir === profileDir) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function notifyChange() {
     for (const listener of changeListeners) {
@@ -765,8 +833,97 @@ export function createAccountManager(
   }
 
   /**
-   * Silently re-extracts fresh cookies from the bound local browser profile (~30ms SQLite WAL
-   * read + ~400ms WIZ sync) for an expired browser-linked account.
+   * Silently refreshes a persistent isolated-profile Gemini account using headless Chromium CDP
+   * so Google's native CheckCookie / DBSC / LSID rotation renews expired short-lived cookies.
+   */
+  async function tryReconnectPersistentAccount(record: SavedAccount): Promise<SavedAccount> {
+    if (record.source.kind !== "persistent") {
+      throw new AntigravitlyError(
+        "BROWSER_COOKIE_BLOCKED",
+        "This account does not use an isolated persistent Gemini profile.",
+      );
+    }
+
+    const profileDir = geminiProfileDirForAccount(record.id);
+    if (hasActiveLoginForProfile(profileDir)) {
+      throw new AntigravitlyError(
+        "ACCOUNT_BUSY",
+        "Interactive Gemini sign-in is currently open for this account.",
+      );
+    }
+
+    const refreshed = await deps.refreshPersistentProfileCookies({
+      userDataDir: profileDir,
+      preferredBrowser: record.source.browser,
+      signal: lifetime.signal,
+    });
+
+    if (!googleEmailsMatch(refreshed.email, record.email)) {
+      throw new AntigravitlyError(
+        "EMAIL_MISMATCH",
+        `Persistent profile is signed in as ${refreshed.email} instead of ${record.email}. Sign out Gemini and connect ${record.email} again.`,
+      );
+    }
+
+    const cookieSource = {
+      mode: "persistent",
+      browser: record.source.browser,
+      profile_id: "gemini-profile",
+      authuser: refreshed.slot,
+      refreshed_at: new Date().toISOString(),
+    };
+    const state = await deps.syncGeminiSessionState({
+      cookie: refreshed.cookie,
+      slot: refreshed.slot,
+      cookieSource,
+      signal: lifetime.signal,
+    });
+
+    const accountDir = join(accountsRoot, record.id);
+    await ensurePrivateDir(accountDir);
+    const newSessionDirName = `session-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const newSessionPath = join(accountDir, newSessionDirName);
+    await ensurePrivateDir(newSessionPath);
+
+    let committed = false;
+    try {
+      await persistSyncedSession(newSessionPath, refreshed.cookie, state);
+      const hydratedModels = hydrateModelsFromSessionState(state);
+      const updated: SavedAccount = {
+        ...record,
+        source: {
+          kind: "persistent",
+          browser: record.source.browser,
+          browserName: record.source.browserName,
+          slot: state.authuser || refreshed.slot || "0",
+        },
+        health: "connected",
+        availableModels: hydratedModels,
+        defaultModelId: pickDefaultModelId(hydratedModels, record.defaultModelId),
+        lastSyncedAt: new Date().toISOString(),
+        lastError: null,
+        sessionDir: newSessionDirName,
+      };
+      await writeAccountRecord(updated);
+      committed = true;
+
+      if (record.sessionDir && record.sessionDir !== newSessionDirName) {
+        await rm(join(accountDir, record.sessionDir), { recursive: true, force: true }).catch(
+          () => {},
+        );
+      }
+      usageCache.delete(record.id);
+      return updated;
+    } finally {
+      if (!committed) {
+        await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Silently re-extracts fresh cookies for an expired browser-linked (~30ms SQLite WAL read)
+   * or persistent isolated-profile (~2s headless CDP refresh) account.
    */
   async function autoRecoverBrowserAccount(
     id: string,
@@ -788,13 +945,20 @@ export function createAccountManager(
       } catch {
         return false;
       }
-      if (record.source.kind !== "browser" || record.health === "disconnected") {
+      if (
+        (record.source.kind !== "browser" && record.source.kind !== "persistent") ||
+        record.health === "disconnected"
+      ) {
         return false;
       }
       busyAccounts.add(id);
       activities.set(id, { status: "running", action: "reconnect" });
       try {
-        await tryReconnectBrowserAccount(record, { probeSiblingProfiles: false });
+        if (record.source.kind === "persistent") {
+          await tryReconnectPersistentAccount(record);
+        } else {
+          await tryReconnectBrowserAccount(record, { probeSiblingProfiles: false });
+        }
         notifyChange();
         return true;
       } catch {
@@ -818,7 +982,9 @@ export function createAccountManager(
     bulkRecoverInFlight = (async () => {
       const records = await readAllRecords();
       const candidates = records.filter(
-        (r) => r.source.kind === "browser" && (r.health === "expired" || r.health === "error"),
+        (r) =>
+          (r.source.kind === "browser" || r.source.kind === "persistent") &&
+          (r.health === "expired" || r.health === "error"),
       );
       let recovered = 0;
       for (const rec of candidates) {
@@ -838,11 +1004,57 @@ export function createAccountManager(
 
   async function runCookieKeepalivePass(): Promise<void> {
     if (closing) return;
+    const now = Date.now();
+    const wokeFromSleep = now - lastKeepaliveTickAt > WAKE_GAP_THRESHOLD_MS;
+    lastKeepaliveTickAt = now;
+
+    const shouldRotateNonPersistent =
+      wokeFromSleep || now - lastRotatePassAt >= NON_PERSISTENT_ROTATE_INTERVAL_MS;
+    if (!wokeFromSleep && !shouldRotateNonPersistent) return;
+    if (shouldRotateNonPersistent) lastRotatePassAt = now;
+
     const records = await readAllRecords();
     let anyUpdated = false;
     for (const record of records) {
-      if (closing || !record.sessionDir || record.health !== "connected") continue;
+      if (closing || !record.sessionDir || record.health === "disconnected") continue;
       if (busyAccounts.has(record.id)) continue;
+
+      if (record.source.kind === "persistent") {
+        // Persistent accounts avoid rapid bare-Node RotateCookies polling; after host sleep/wake
+        // verify lightweight WIZ state and trigger ~2s headless refresh only if actually expired.
+        if (!wokeFromSleep && record.health === "connected") continue;
+        const cookiePath = join(accountsRoot, record.id, record.sessionDir, "cookie.txt");
+        let cookie = "";
+        try {
+          cookie = (await readFile(cookiePath, "utf8")).trim();
+        } catch {
+          cookie = "";
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        try {
+          if (cookie) {
+            await deps.syncGeminiSessionState({
+              cookie,
+              slot: record.source.slot,
+              signal: controller.signal,
+            });
+          } else {
+            throw new AntigravitlyError("SESSION_EXPIRED", "Empty cookie");
+          }
+        } catch (err) {
+          if (err instanceof AntigravitlyError && err.code === "SESSION_EXPIRED") {
+            if (await autoRecoverBrowserAccount(record.id, { bypassCooldown: true })) {
+              anyUpdated = true;
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        continue;
+      }
+
+      if (record.health !== "connected" || !shouldRotateNonPersistent) continue;
       const cookiePath = join(accountsRoot, record.id, record.sessionDir, "cookie.txt");
       let cookie = "";
       try {
@@ -924,6 +1136,192 @@ export function createAccountManager(
     } catch {
       return null;
     }
+  }
+
+  function stopPendingLoginTimers(pending: PendingPersistentGeminiLogin): void {
+    if (pending.pollTimer) {
+      clearInterval(pending.pollTimer);
+      pending.pollTimer = null;
+    }
+    if (pending.timeoutTimer) {
+      clearTimeout(pending.timeoutTimer);
+      pending.timeoutTimer = null;
+    }
+  }
+
+  async function commitPersistentProfileSession(params: {
+    targetAccountId: string | null;
+    expectedEmail: string | null;
+    browser: BrowserId;
+    browserName: string;
+    sourceProfileDir: string;
+    isStaging: boolean;
+    cookie: string;
+    state: GemSessionState;
+    label?: string;
+  }): Promise<AccountSummary> {
+    if (params.expectedEmail && !googleEmailsMatch(params.state.email, params.expectedEmail)) {
+      throw new AntigravitlyError(
+        "EMAIL_MISMATCH",
+        `Signed into Gemini as ${params.state.email}, which does not match ${params.expectedEmail}. Sign in again with ${params.expectedEmail}.`,
+      );
+    }
+
+    const existingRecords = await readAllRecords();
+    const existingAccount = params.targetAccountId
+      ? await readAccountRecord(params.targetAccountId)
+      : existingRecords.find((record) => googleEmailsMatch(record.email, params.state.email));
+
+    const id = existingAccount?.id ?? randomUUID();
+    const accountDir = join(accountsRoot, id);
+    await ensurePrivateDir(accountDir);
+
+    const destProfileDir = geminiProfileDirForAccount(id);
+    if (params.isStaging && params.sourceProfileDir !== destProfileDir) {
+      await ensurePrivateDir(dirname(destProfileDir));
+      await rm(destProfileDir, { recursive: true, force: true }).catch(() => {});
+      await rename(params.sourceProfileDir, destProfileDir).catch(async () => {
+        await cp(params.sourceProfileDir, destProfileDir, { recursive: true });
+        await rm(params.sourceProfileDir, { recursive: true, force: true }).catch(() => {});
+      });
+    }
+
+    const newSessionDirName = `session-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const newSessionPath = join(accountDir, newSessionDirName);
+    await ensurePrivateDir(newSessionPath);
+
+    let committed = false;
+    try {
+      await persistSyncedSession(newSessionPath, params.cookie, params.state);
+      const hydratedModels = hydrateModelsFromSessionState(params.state);
+      const saved: SavedAccount = {
+        id,
+        label:
+          params.label?.trim() ||
+          existingAccount?.label ||
+          defaultAccountLabel(params.state.email),
+        email: params.state.email.trim().toLowerCase(),
+        source: {
+          kind: "persistent",
+          browser: params.browser,
+          browserName: params.browserName,
+          slot: params.state.authuser || "0",
+        },
+        health: "connected",
+        defaultModelId: pickDefaultModelId(hydratedModels, existingAccount?.defaultModelId),
+        availableModels: hydratedModels,
+        lastSyncedAt: new Date().toISOString(),
+        lastError: null,
+        sessionDir: newSessionDirName,
+      };
+      await writeAccountRecord(saved);
+      committed = true;
+
+      if (existingAccount?.sessionDir && existingAccount.sessionDir !== newSessionDirName) {
+        await rm(join(accountDir, existingAccount.sessionDir), {
+          recursive: true,
+          force: true,
+        }).catch(() => {});
+      }
+
+      const settings = await settingsStore.read();
+      if (!settings.defaultAccountId) {
+        await settingsStore.update({ defaultAccountId: saved.id });
+      }
+      usageCache.delete(id);
+      notifyChange();
+
+      const all = await readAllRecords();
+      const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+      return toSummary(saved, defaultAccountId);
+    } finally {
+      if (!committed) {
+        await rm(newSessionPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  async function finalizePendingPersistentLogin(
+    pending: PendingPersistentGeminiLogin,
+    options: { label?: string; cookie?: string; state?: GemSessionState; closedByUser?: boolean } = {},
+  ): Promise<AccountSummary> {
+    if (pending.completing) return pending.completing;
+    // Mark synchronously before any await so synchronous `close` events from terminateBrowserGracefully
+    // never re-enter finalization a second time.
+    pending.finalizing = true;
+
+    const job = (async () => {
+      stopPendingLoginTimers(pending);
+      if (pending.child) {
+        const childToClose = pending.child;
+        pending.child = null;
+        await deps.terminateBrowserGracefully(childToClose, 3000).catch(() => {});
+      }
+
+      let cookie = options.cookie ?? "";
+      let state = options.state ?? null;
+      if (!cookie || !state) {
+        const refreshed = await deps.refreshPersistentProfileCookies({
+          userDataDir: pending.profileDir,
+          preferredBrowser: pending.browser,
+          signal: lifetime.signal,
+        });
+        cookie = refreshed.cookie;
+        state = await deps.syncGeminiSessionState({
+          cookie,
+          slot: refreshed.slot,
+          cookieSource: {
+            mode: "persistent",
+            browser: pending.browser,
+            profile_id: "gemini-profile",
+            authuser: refreshed.slot,
+            refreshed_at: new Date().toISOString(),
+          },
+          signal: lifetime.signal,
+        });
+      }
+
+      const summary = await commitPersistentProfileSession({
+        targetAccountId: pending.targetAccountId,
+        expectedEmail: pending.expectedEmail,
+        browser: pending.browser,
+        browserName: pending.browserName,
+        sourceProfileDir: pending.profileDir,
+        isStaging: pending.isStaging,
+        cookie,
+        state,
+        label: options.label ?? pending.preferredLabel,
+      });
+
+      pending.status = "connected";
+      pending.account = summary;
+      pending.error = null;
+      return summary;
+    })()
+      .catch(async (err) => {
+        const diag = toPublicDiagnostic(
+          err,
+          "Gemini sign-in did not complete. Click Connect Gemini to try again.",
+        );
+        if (pending.isStaging) {
+          await rm(pending.profileDir, { recursive: true, force: true }).catch(() => {});
+        }
+        if (options.closedByUser && diag.code === "SESSION_EXPIRED") {
+          pending.status = "canceled";
+          pending.error = null;
+        } else {
+          pending.status = "error";
+          pending.error = diag.message;
+        }
+        throw err;
+      })
+      .finally(() => {
+        pending.completing = null;
+        pending.finalizing = false;
+      });
+
+    pending.completing = job;
+    return job;
   }
 
   return {
@@ -1302,6 +1700,72 @@ export function createAccountManager(
         );
       }
 
+      if (record.source.kind === "persistent") {
+        // Fast path: try lightweight HTTP rotation/sync first; then silent ~2s headless CDP refresh.
+        if (record.sessionDir && (await tryRotateAndResyncSession(record))) {
+          const freshRecord = await readAccountRecord(id);
+          const all = await readAllRecords();
+          const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+          return {
+            account: toSummary(freshRecord, defaultAccountId),
+            reconnected: true,
+            needsBrowserLogin: false,
+            loginUrl: null,
+            launchedBrowser: false,
+            reason: null,
+          };
+        }
+
+        busyAccounts.add(id);
+        if (!checkOnly) {
+          activities.set(id, { status: "running", action: "reconnect" });
+        }
+        try {
+          const updated = await tryReconnectPersistentAccount(record);
+          notifyChange();
+          const all = await readAllRecords();
+          const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+          return {
+            account: toSummary(updated, defaultAccountId),
+            reconnected: true,
+            needsBrowserLogin: false,
+            loginUrl: null,
+            launchedBrowser: false,
+            reason: null,
+          };
+        } catch (error) {
+          const diag = toPublicDiagnostic(
+            error,
+            "Persistent Gemini session requires interactive sign-in. Click Connect Gemini to sign in again.",
+          );
+          const nextHealth: SavedAccount["health"] =
+            diag.code === "SESSION_EXPIRED" || diag.code === "EMAIL_MISMATCH"
+              ? "expired"
+              : "error";
+          const updatedRecord: SavedAccount = {
+            ...record,
+            health: nextHealth,
+            lastError: diag,
+          };
+          await writeAccountRecord(updatedRecord).catch(() => {});
+          notifyChange();
+          const all = await readAllRecords();
+          const defaultAccountId = await resolveEffectiveDefaultAccountId(all);
+          return {
+            account: toSummary(updatedRecord, defaultAccountId),
+            reconnected: false,
+            needsBrowserLogin: true,
+            browserAutoExtractSupported: true,
+            loginUrl,
+            launchedBrowser: false,
+            reason: diag.message,
+          };
+        } finally {
+          activities.delete(id);
+          busyAccounts.delete(id);
+        }
+      }
+
       const browserCanAutoExtract =
         record.source.kind === "browser" && resolveGemBrowserArg(record.source.browser) !== null;
 
@@ -1551,6 +2015,11 @@ export function createAccountManager(
             force: true,
           }).catch(() => {});
         }
+        // Clear isolated persistent Gemini profile on Sign Out Gemini (leaves agy-home intact).
+        await rm(geminiProfileDirForAccount(id), {
+          recursive: true,
+          force: true,
+        }).catch(() => {});
         const { sessionDir: _removed, ...rest } = record;
         await writeAccountRecord({
           ...rest,
@@ -1634,7 +2103,7 @@ export function createAccountManager(
           if (error instanceof AntigravitlyError && error.code === "SESSION_EXPIRED") {
             const recovered =
               (await tryRotateAndResyncSession(record)) ||
-              (record.source.kind === "browser" &&
+              ((record.source.kind === "browser" || record.source.kind === "persistent") &&
                 (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
             if (recovered) {
               const refreshed = await readAccountRecord(id);
@@ -1709,7 +2178,7 @@ export function createAccountManager(
         ) {
           const preRecovered =
             (await tryRotateAndResyncSession(record)) ||
-            (record.source.kind === "browser" &&
+            ((record.source.kind === "browser" || record.source.kind === "persistent") &&
               (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
           if (preRecovered) {
             record = await readAccountRecord(id);
@@ -1787,7 +2256,7 @@ export function createAccountManager(
           ) {
             const recovered =
               (await tryRotateAndResyncSession(record)) ||
-              (record.source.kind === "browser" &&
+              ((record.source.kind === "browser" || record.source.kind === "persistent") &&
                 (await autoRecoverBrowserAccount(id, { bypassCooldown: true })));
             if (recovered) {
               shouldRetryAfterRecover = true;
@@ -1941,10 +2410,15 @@ export function createAccountManager(
     > {
       let records = await readAllRecords();
       if (options.refreshBeforeExport) {
-        // Re-extract fresh cookies from local desktop browsers when available so remote hosts
-        // receive newly rotated SID/SIDTS cookies ready for immediate use.
+        // Re-extract fresh cookies from local desktop browsers or persistent profiles so remote
+        // hosts receive newly rotated SID/SIDTS cookies ready for immediate use.
         for (const rec of records) {
-          if (rec.source.kind === "browser" && resolveGemBrowserArg(rec.source.browser) !== null) {
+          if (rec.source.kind === "persistent") {
+            await tryReconnectPersistentAccount(rec).catch(() => {});
+          } else if (
+            rec.source.kind === "browser" &&
+            resolveGemBrowserArg(rec.source.browser) !== null
+          ) {
             await tryReconnectBrowserAccount(rec, { probeSiblingProfiles: false }).catch(() => {});
           }
         }
@@ -2074,12 +2548,246 @@ export function createAccountManager(
       return { account: saved, webConnected };
     },
 
+    async startPersistentLogin(
+      options: { accountId?: string; label?: string } = {},
+    ): Promise<PersistentGeminiLoginStartResult> {
+      if (closing) {
+        throw new AntigravitlyError("ACCOUNT_BUSY", "Plugin is shutting down.");
+      }
+
+      const targetRecord = options.accountId ? await readAccountRecord(options.accountId) : null;
+      const preferredBrowser =
+        targetRecord && (targetRecord.source.kind === "persistent" || targetRecord.source.kind === "browser")
+          ? targetRecord.source.browser
+          : null;
+      const bin = await deps.resolvePersistentChromiumBinary(preferredBrowser);
+      if (!bin) {
+        throw new AntigravitlyError(
+          "BROWSER_COOKIE_BLOCKED",
+          "No Chromium browser (Chrome, Brave, Edge, or Chromium) was found on this host. Use Sync from Host or Import via Copy as cURL instead.",
+        );
+      }
+
+      // Cancel any existing pending login for the same account so we never race on SingletonLock.
+      for (const existing of [...pendingPersistentLogins.values()]) {
+        if (
+          existing.status === "waiting" &&
+          ((targetRecord && existing.targetAccountId === targetRecord.id) ||
+            (!targetRecord && existing.isStaging))
+        ) {
+          await this.cancelPersistentLogin(existing.sessionId);
+        }
+      }
+
+      const sessionId = randomUUID();
+      const isStaging = !targetRecord;
+      const profileDir = targetRecord
+        ? geminiProfileDirForAccount(targetRecord.id)
+        : join(dataRoot, "gemini-login-staging", sessionId);
+
+      // Fast check: if this account already has a valid signed-in isolated profile, reconnect immediately.
+      if (targetRecord) {
+        const hasExistingProfile = await access(profileDir, constants.R_OK)
+          .then(() => true)
+          .catch(() => false);
+        if (hasExistingProfile) {
+          try {
+            const refreshed = await deps.refreshPersistentProfileCookies({
+              userDataDir: profileDir,
+              preferredBrowser: bin.browser,
+              timeoutMs: 12_000,
+              signal: lifetime.signal,
+            });
+            if (googleEmailsMatch(refreshed.email, targetRecord.email)) {
+              const state = await deps.syncGeminiSessionState({
+                cookie: refreshed.cookie,
+                slot: refreshed.slot,
+                cookieSource: {
+                  mode: "persistent",
+                  browser: bin.browser,
+                  profile_id: "gemini-profile",
+                  authuser: refreshed.slot,
+                  refreshed_at: new Date().toISOString(),
+                },
+                signal: lifetime.signal,
+              });
+              const summary = await commitPersistentProfileSession({
+                targetAccountId: targetRecord.id,
+                expectedEmail: targetRecord.email,
+                browser: bin.browser,
+                browserName: bin.browserName,
+                sourceProfileDir: profileDir,
+                isStaging: false,
+                cookie: refreshed.cookie,
+                state,
+              });
+              return {
+                sessionId,
+                status: "connected",
+                browserName: bin.browserName,
+                account: summary,
+              };
+            }
+          } catch {
+            // Existing profile requires interactive sign-in; fall through to launch login window.
+          }
+        }
+      }
+
+      const child = await deps.launchPersistentLoginWindow({
+        executablePath: bin.executablePath,
+        userDataDir: profileDir,
+        email: targetRecord?.email,
+      });
+
+      const pending: PendingPersistentGeminiLogin = {
+        sessionId,
+        targetAccountId: targetRecord?.id ?? null,
+        expectedEmail: targetRecord?.email ?? null,
+        preferredLabel: options.label?.trim() || undefined,
+        browser: bin.browser,
+        browserName: bin.browserName,
+        profileDir,
+        isStaging,
+        child,
+        pollTimer: null,
+        timeoutTimer: null,
+        status: "waiting",
+        finalizing: false,
+        completing: null,
+      };
+      pendingPersistentLogins.set(sessionId, pending);
+
+      // On macOS/Linux, silently watch the isolated profile's Cookies WAL every 2s so sign-in
+      // completes and auto-closes the login window the moment gemini.google.com loads.
+      if (process.platform !== "win32") {
+        let pollInFlight = false;
+        pending.pollTimer = setInterval(() => {
+          if (pollInFlight || pending.status !== "waiting" || pending.completing || closing) return;
+          pollInFlight = true;
+          void (async () => {
+            try {
+              const extracted = await deps.extractChromiumCookiesFromUserDataDir(
+                bin.browser,
+                profileDir,
+                "Default",
+              );
+              const state = await deps.syncGeminiSessionState({
+                cookie: extracted.cookie,
+                slot: "0",
+                cookieSource: {
+                  mode: "persistent",
+                  browser: bin.browser,
+                  profile_id: "gemini-profile",
+                  authuser: "0",
+                  refreshed_at: new Date().toISOString(),
+                },
+                signal: lifetime.signal,
+              });
+              if (pending.expectedEmail && !googleEmailsMatch(state.email, pending.expectedEmail)) {
+                return;
+              }
+              await finalizePendingPersistentLogin(pending, {
+                cookie: extracted.cookie,
+                state,
+              });
+            } catch {
+              // User has not finished signing in yet; keep polling cleanly.
+            } finally {
+              pollInFlight = false;
+            }
+          })();
+        }, 2000);
+        (pending.pollTimer as unknown as { unref?: () => void }).unref?.();
+      }
+
+      // If the user closes the sign-in window manually (standard flow on Windows, or fallback on macOS/Linux),
+      // immediately check via ~1.5s headless CDP whether sign-in succeeded before marking canceled.
+      child.once("close", () => {
+        if (pending.child === child) pending.child = null;
+        if (pending.finalizing || pending.status !== "waiting" || pending.completing || closing) return;
+        void finalizePendingPersistentLogin(pending, { closedByUser: true }).catch(() => {});
+      });
+
+      pending.timeoutTimer = setTimeout(() => {
+        if (pending.status === "waiting") {
+          void this.cancelPersistentLogin(sessionId);
+        }
+      }, 15 * 60 * 1000);
+      (pending.timeoutTimer as unknown as { unref?: () => void }).unref?.();
+
+      return {
+        sessionId,
+        status: "waiting",
+        browserName: bin.browserName,
+      };
+    },
+
+    getPersistentLoginStatus(sessionId: string): PersistentGeminiLoginStatusResult {
+      const pending = pendingPersistentLogins.get(sessionId);
+      if (!pending) {
+        return {
+          status: "canceled",
+          error: null,
+        };
+      }
+      return {
+        status: pending.status,
+        ...(pending.account ? { account: pending.account } : {}),
+        error: pending.error ?? null,
+      };
+    },
+
+    async completePersistentLogin(sessionId: string, label?: string): Promise<AccountSummary> {
+      const pending = pendingPersistentLogins.get(sessionId);
+      if (!pending) {
+        throw new AntigravitlyError(
+          "SESSION_EXPIRED",
+          "No active Gemini sign-in window was found. Click Connect Gemini to start again.",
+        );
+      }
+      if (pending.status === "connected" && pending.account) {
+        return pending.account;
+      }
+      return finalizePendingPersistentLogin(pending, { label });
+    },
+
+    async cancelPersistentLogin(sessionId: string): Promise<{ accepted: true }> {
+      const pending = pendingPersistentLogins.get(sessionId);
+      if (!pending) return { accepted: true };
+      stopPendingLoginTimers(pending);
+      if (pending.status === "waiting") {
+        pending.status = "canceled";
+      }
+      if (pending.child) {
+        const childToClose = pending.child;
+        pending.child = null;
+        await deps.terminateBrowserGracefully(childToClose, 2500).catch(() => {});
+      }
+      if (pending.isStaging && pending.status !== "connected") {
+        await rm(pending.profileDir, { recursive: true, force: true }).catch(() => {});
+      }
+      pendingPersistentLogins.delete(sessionId);
+      return { accepted: true };
+    },
+
     autoRecoverBrowserAccount,
     reconnectExpiredBrowserAccounts,
 
     async close(): Promise<void> {
       closing = true;
       clearInterval(keepaliveTimer);
+      for (const pending of [...pendingPersistentLogins.values()]) {
+        stopPendingLoginTimers(pending);
+        if (pending.child) {
+          void deps.terminateBrowserGracefully(pending.child, 1500).catch(() => {});
+          pending.child = null;
+        }
+        if (pending.isStaging && pending.status !== "connected") {
+          void rm(pending.profileDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      pendingPersistentLogins.clear();
       lifetime.abort();
       for (const turnSet of activeTurns.values()) {
         for (const controller of turnSet) {

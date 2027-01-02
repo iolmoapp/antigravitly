@@ -7,6 +7,7 @@ import type { GemHealth } from "../shared/contracts";
 import { normalizeHostPlatform } from "./browsers";
 import { AntigravitlyError } from "./errors";
 import { GEM_GATEWAY_VERSION } from "./gem/gateway-server";
+import { resolvePersistentChromiumBinary } from "./gem/persistent-profile";
 
 export const GEM_VERSION = GEM_GATEWAY_VERSION;
 export const GEM_GITHUB_REPO = "iolmoapp/gem";
@@ -472,6 +473,12 @@ export async function checkGemHealth(
   envOptions?: Omit<GemDiscoveryEnv, "customBinaryPath">,
 ): Promise<GemHealth> {
   const platform = normalizeHostPlatform(envOptions?.platform ?? process.platform);
+  const persistentBin = await resolvePersistentChromiumBinary(
+    null,
+    envOptions
+      ? { platform: envOptions.platform, homeDir: envOptions.homeDir, env: envOptions.env }
+      : undefined,
+  ).catch(() => null);
   try {
     const resolved = await resolveGemBinary(customBinaryPath, envOptions);
     const liveVersion =
@@ -487,6 +494,8 @@ export async function checkGemHealth(
       source: resolved?.source ?? "embedded",
       platform,
       autoInstalled: false,
+      persistentLoginSupported: Boolean(persistentBin),
+      persistentBrowserName: persistentBin?.browserName ?? null,
       error: null,
     };
   } catch (error) {
@@ -499,6 +508,8 @@ export async function checkGemHealth(
       source: "embedded",
       platform,
       autoInstalled: false,
+      persistentLoginSupported: Boolean(persistentBin),
+      persistentBrowserName: persistentBin?.browserName ?? null,
       error: error instanceof Error ? error.message : null,
     };
   }

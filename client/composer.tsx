@@ -451,7 +451,7 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
     mutationFn: async (account: AccountSummary) => {
       setRefreshingId(account.id);
       if (isGeminiWeb) {
-        if (account.source.kind === "browser") {
+        if (account.source.kind === "browser" || account.source.kind === "persistent") {
           const res = await reconnectWeb({ id: account.id });
           return { kind: "gemini" as const, res };
         }
@@ -490,6 +490,13 @@ export function AccountSwitcherComposerItem({ theme, layout }: PluginComposerIte
           return;
         }
         if (res.needsBrowserLogin && res.loginUrl) {
+          if (res.account.source.kind === "persistent") {
+            toast.show(
+              `Gemini sign-in expired for ${res.account.label}. Click Connect Gemini in Antigravitly Settings.`,
+              { variant: "warning" },
+            );
+            return;
+          }
           if (!res.launchedBrowser) {
             void openExternalUrl(res.loginUrl);
           }

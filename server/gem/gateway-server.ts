@@ -14,7 +14,7 @@ import {
 } from "./tool-bridge";
 import { streamGemTurn } from "./transport";
 
-export const GEM_GATEWAY_VERSION = "1.2.1";
+export const GEM_GATEWAY_VERSION = "1.4.0";
 
 export interface GemGatewayCredentials {
   accountId: string;

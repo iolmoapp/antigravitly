@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -24,6 +26,7 @@ import {
 import { AntigravitlyError } from "../server/errors";
 import { resolveGemCommandSync } from "../server/gem";
 import { checkCookieHealth } from "../server/gem/cookies";
+import { buildCookieHeaderFromCdpCookies } from "../server/gem/persistent-profile";
 import type { GemSessionState } from "../server/gem/protocol";
 import {
   compileAnthropicMessagesRequest,
@@ -1590,5 +1593,156 @@ describe('v1.0.10 "Provider · Model" naming across Pi, Codex, and OpenCode', ()
     expect(res.content).toContain('"Ultra"');
     expect(res.content).toContain('"Unsloth · Qwen 3.8"');
     expect(res.content).toContain('"OpenAI · GPT-6"');
+  });
+});
+
+describe("Persistent isolated Gemini profile & Antigravity UI/settings parity", () => {
+  it("buildCookieHeaderFromCdpCookies filters expired/off-domain cookies and preserves gemini domain precedence", () => {
+    const now = 1_800_000_000;
+    const header = buildCookieHeaderFromCdpCookies(
+      [
+        { name: "__Host-1PLSID", value: "accounts-only", domain: "accounts.google.com", expires: now + 9999 },
+        { name: "OSID", value: "root-val", domain: ".google.com", expires: now + 9999 },
+        { name: "OSID", value: "gemini-val", domain: "gemini.google.com", expires: now + 9999 },
+        { name: "__Secure-1PSID", value: "sid-live", domain: ".google.com", expires: now + 9999 },
+        { name: "__Secure-1PSIDTS", value: "expired-ts", domain: ".google.com", expires: now - 10 },
+        { name: "SAPISID", value: "sapi-ok", domain: ".google.com", expires: -1 },
+        { name: "BAD", value: "inject\r\nheader", domain: ".google.com", expires: now + 9999 },
+      ],
+      now,
+    );
+    expect(header).toContain("OSID=gemini-val");
+    expect(header).toContain("__Secure-1PSID=sid-live");
+    expect(header).toContain("SAPISID=sapi-ok");
+    expect(header).not.toContain("accounts-only");
+    expect(header).not.toContain("expired-ts");
+    expect(header).not.toContain("BAD=");
+  });
+
+  it("supports one-time persistent Gemini login, silent headless CDP recovery on SESSION_EXPIRED, and isolated sign-out", async () => {
+    const root = await makeTempDir("antigravitly-persistent-");
+    const settingsStore = createSettingsStore(root);
+    const staleCookie = "__Secure-1PSID=stale; SAPISID=stale";
+    const freshCookie = "__Secure-1PSID=fresh; SAPISID=fresh";
+
+    const childEmitter = new EventEmitter();
+    const fakeChild = Object.assign(childEmitter, {
+      exitCode: null as number | null,
+      killed: false,
+      kill() {
+        this.killed = true;
+        this.exitCode = 0;
+        childEmitter.emit("close", 0);
+        return true;
+      },
+    }) as unknown as ChildProcess;
+
+    let cdpRefreshCalls = 0;
+    let turnCalls = 0;
+
+    const accounts = createAccountManager(root, settingsStore, {
+      resolvePersistentChromiumBinary: vi.fn(async () => ({
+        browser: "chrome" as const,
+        browserName: "Google Chrome",
+        executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      })),
+      launchPersistentLoginWindow: vi.fn(async ({ userDataDir }) => {
+        await mkdir(userDataDir, { recursive: true });
+        await writeFile(join(userDataDir, "marker.txt"), "profile-data");
+        return fakeChild;
+      }),
+      extractChromiumCookiesFromUserDataDir: vi.fn(async () => {
+        throw new AntigravitlyError("NO_SIGNED_IN_ACCOUNTS", "Not signed in yet");
+      }),
+      refreshPersistentProfileCookies: vi.fn(async () => {
+        cdpRefreshCalls += 1;
+        return {
+          cookie: cdpRefreshCalls === 1 ? staleCookie : freshCookie,
+          email: "perm.user@gmail.com",
+          slot: "0",
+        };
+      }),
+      terminateBrowserGracefully: vi.fn(async (child) => {
+        child.kill("SIGTERM");
+      }),
+      rotateGoogleCookies: vi.fn(async (cookie) => ({
+        ok: false,
+        status: 401,
+        cookie,
+        changed: false,
+      })),
+      syncGeminiSessionState: vi.fn(async ({ slot }) => makeGemState("perm.user@gmail.com", slot)),
+      streamGemTurn: vi.fn(async (opts) => {
+        turnCalls += 1;
+        if (opts.cookie === staleCookie) {
+          throw new AntigravitlyError("SESSION_EXPIRED", "Short-lived __Secure-1PSIDTS expired after sleep");
+        }
+        return {
+          ok: true,
+          httpStatus: 200,
+          text: "Recovered silently via headless CDP!",
+          thoughts: "",
+          conversationId: "c_perm123",
+          requestId: "r_perm123",
+          responseId: "rc_perm123",
+          modelDisplay: "Neon",
+          resolvedModeCategory: "MODE_CATEGORY_ULTRA",
+          thinkingLevel: "THINKING_LEVEL_EXTENDED",
+          elapsedSeconds: 0.1,
+          sawCodeExecution: false,
+          sawCannedError: false,
+          errors: [],
+        };
+      }),
+    });
+
+    const started = await accounts.startPersistentLogin({ label: "PermUser" });
+    expect(started.status).toBe("waiting");
+    expect(started.browserName).toBe("Google Chrome");
+
+    const completed = await accounts.completePersistentLogin(started.sessionId);
+    expect(completed.email).toBe("perm.user@gmail.com");
+    expect(completed.label).toBe("PermUser");
+    expect(completed.connected).toBe(true);
+    expect(completed.source).toEqual({
+      kind: "persistent",
+      browser: "chrome",
+      browserName: "Google Chrome",
+      slot: "0",
+    });
+
+    // Verify isolated gemini-profile directory was moved into accounts/<id>/gemini-profile.
+    const profileMarker = await readFile(
+      join(root, "accounts", completed.id, "gemini-profile", "marker.txt"),
+      "utf8",
+    );
+    expect(profileMarker).toBe("profile-data");
+
+    // Simulate expired __Secure-1PSIDTS after Mac sleep: streamTurn transparently triggers
+    // headless CDP refresh and succeeds on retry with zero user sign-in prompt!
+    const turn = await accounts.streamTurn(
+      completed.id,
+      "Hello after sleep",
+      new AbortController().signal,
+    );
+    expect(turn.text).toBe("Recovered silently via headless CDP!");
+    expect(turnCalls).toBe(2);
+    expect(cdpRefreshCalls).toBe(2);
+
+    // Sign Out Gemini removes gemini-profile while keeping agy-home intact.
+    const fakeAgyHome = join(root, "accounts", completed.id, "agy-home");
+    await mkdir(fakeAgyHome, { recursive: true });
+    await writeFile(join(fakeAgyHome, "token"), "keep-me");
+    await accounts.disconnect(completed.id);
+
+    const hasProfileAfterSignOut = await stat(
+      join(root, "accounts", completed.id, "gemini-profile"),
+    )
+      .then(() => true)
+      .catch(() => false);
+    expect(hasProfileAfterSignOut).toBe(false);
+    expect(await readFile(join(fakeAgyHome, "token"), "utf8")).toBe("keep-me");
+
+    await accounts.close();
   });
 });

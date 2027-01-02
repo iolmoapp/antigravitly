@@ -28,6 +28,10 @@ import {
   gatewayStartRpc,
   gatewayStatusRpc,
   gatewayStopRpc,
+  geminiCancelLoginRpc,
+  geminiCompleteLoginRpc,
+  geminiLoginStatusRpc,
+  geminiStartLoginRpc,
   getAccountUsageRpc,
   getProfileScanRpc,
   hostIdentityRpc,
@@ -713,10 +717,12 @@ export default function contribute(server: PluginServerContext) {
 
   async function runBootAccountRecoveryAndGateway(): Promise<boolean> {
     const { accounts: before } = await accounts.list();
-    const hasExpiredBrowser = before.some(
-      (a) => a.source.kind === "browser" && (a.health === "expired" || a.health === "error"),
+    const hasExpiredRecoverable = before.some(
+      (a) =>
+        (a.source.kind === "browser" || a.source.kind === "persistent") &&
+        (a.health === "expired" || a.health === "error"),
     );
-    if (hasExpiredBrowser) {
+    if (hasExpiredRecoverable) {
       await accounts.reconnectExpiredBrowserAccounts().catch(() => 0);
     }
     const settings = await settingsStore.read();
@@ -732,7 +738,9 @@ export default function contribute(server: PluginServerContext) {
     }
     const { accounts: after } = await accounts.list();
     return after.some(
-      (a) => a.source.kind === "browser" && (a.health === "expired" || a.health === "error"),
+      (a) =>
+        (a.source.kind === "browser" || a.source.kind === "persistent") &&
+        (a.health === "expired" || a.health === "error"),
     );
   }
 
@@ -993,6 +1001,44 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getAccountUsageRpc, ({ id, force }) => accounts.getUsage(id, { force }));
+
+  // Persistent isolated-profile Gemini sign-in RPC handlers
+  server.handle(geminiStartLoginRpc, async ({ accountId, label }, { paseo }) => {
+    const res = await accounts.startPersistentLogin({ accountId, label });
+    if (res.status === "connected" && res.account) {
+      void ensureGatewayAutoStarted().catch(() => {});
+      void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
+      return {
+        ...res,
+        account: await hydrateAccountWithAgy(res.account),
+      };
+    }
+    return res;
+  });
+
+  server.handle(geminiLoginStatusRpc, async ({ sessionId }, { paseo }) => {
+    const res = accounts.getPersistentLoginStatus(sessionId);
+    if (res.status === "connected" && res.account) {
+      void ensureGatewayAutoStarted().catch(() => {});
+      void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
+      return {
+        ...res,
+        account: await hydrateAccountWithAgy(res.account),
+      };
+    }
+    return res;
+  });
+
+  server.handle(geminiCompleteLoginRpc, async ({ sessionId, label }, { paseo }) => {
+    const account = await accounts.completePersistentLogin(sessionId, label);
+    void ensureGatewayAutoStarted().catch(() => {});
+    void paseo.providers.refresh({ providers: [PROVIDER_ID] }).catch(() => {});
+    return { account: await hydrateAccountWithAgy(account) };
+  });
+
+  server.handle(geminiCancelLoginRpc, ({ sessionId }) =>
+    accounts.cancelPersistentLogin(sessionId),
+  );
 
   // Antigravity (`agy`) multi-account RPC handlers
   server.handle(agyStartLoginRpc, async ({ accountId }) => {

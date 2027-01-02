@@ -165,7 +165,10 @@ export function createGatewayManager(
       const { accounts: all } = await accounts.list();
       const pinned = all.find((a) => a.id === boundAccountId);
       if (pinned && pinned.health !== "disconnected") {
-        if (pinned.source.kind === "browser" && (await accounts.autoRecoverBrowserAccount(pinned.id))) {
+        if (
+          (pinned.source.kind === "browser" || pinned.source.kind === "persistent") &&
+          (await accounts.autoRecoverBrowserAccount(pinned.id))
+        ) {
           const recovered = await accounts.getAccountCredentials(pinned.id, { strict: true });
           if (recovered) {
             boundAccountId = recovered.accountId;

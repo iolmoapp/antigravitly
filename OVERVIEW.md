@@ -6,7 +6,7 @@ Browser profile discovery, cookie decryption, OAuth isolation, quota queries, ep
 
 Isolated Google Antigravity logins run inside dedicated account directories under `$PASEO_HOME/plugin-data/antigravitly/accounts/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, avoiding macOS Keychain prompts while merging with SKILLsly and MCPsly session configs and restoring the user's real home directory for spawned tools.
 
-When an expired browser-linked account cannot be refreshed silently from local cookies or shifted `authuser` slots, Reconnect opens Google Sign-In in the bound browser profile (or via Paseo's external URL handler) and polls read-only until sign-in finishes.
+Persistent Gemini sessions mirror that same per-account isolation under `$PASEO_HOME/plugin-data/antigravitly/accounts/<id>/gemini-profile/`: clicking Connect Gemini opens a stock Chromium window once (no automation flags) so Google passkeys and 2FA work normally, closes automatically on sign-in, and silently refreshes expired short-lived cookies via headless Chromium CDP (`ServiceLogin?passive=true`) using the profile's long-lived session without interrupting daily browser usage. Legacy browser-linked accounts also continue to work and can be upgraded in one click, while mobile and headless hosts stay synced via One-Click Sync from Host or Copy as cURL.
 
 ## Setup
 
@@ -17,7 +17,7 @@ When an expired browser-linked account cannot be refreshed silently from local c
    - `agy` (Google Antigravity CLI, required for multi-account Antigravity login and quotas; `https://antigravity.google/cli/install.sh` or `install.ps1`).
    - `pi` (Pi Coding Agent, optional custom Gemini harness engine; `https://pi.dev/install.sh` or `install.ps1`, falling back to global `@earendil-works/pi-coding-agent` with lifecycle scripts disabled).
    You can select individual tools to approve and install, or decline to leave missing tools uninstalled.
-4. Click Add Account to scan Chromium browser profiles for signed-in Google `authuser` slots (`u/0`, `u/1`, ...) or use Import via Copy as cURL on Windows Chrome v127+ App-Bound Encryption, locked keychains, Firefox, or Safari.
+4. Click Add Account to sign in once with Gemini (Persistent Sign-In) in a dedicated isolated Chromium profile, authorize Antigravity (Google OAuth), sync accounts from another connected Paseo host, scan local Chromium browser profiles, or import cookies via Copy as cURL. Each account card shows symmetric Gemini Quota and Antigravity Quota panels with per-provider Use, Connect, and Sign Out controls.
 5. Optional: connect isolated Antigravity logins per account, sync Codex, Pi, or OpenCode in the Agentic Workflow Harnesses section, or click Update All in Runtime & CLI Health to run each already-installed CLI's built-in updater (`agy update`, `gem update`, `pi update`, `opencode upgrade`, `codex update`) and re-sync enabled harnesses without installing any missing tools.
 
 Supported daemon operating systems: macOS, Linux, and Windows.

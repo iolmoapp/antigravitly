@@ -422,15 +422,9 @@ function buildDeduplicatedCatalogModels(
   const preferredAccount =
     candidates.find((a) => a.id === defaultAccountId) ?? candidates[0];
   const preferredModels = buildAccessibleGeminiModels(preferredAccount.availableModels);
-  const preferredDefault = preferredAccount.availableModels.find(
-    (m) => m.id === preferredAccount.defaultModelId,
-  );
-  const defaultGatewayId = preferredDefault
-    ? buildAccessibleGeminiModels([preferredDefault])[0]?.gatewayId
-    : preferredModels[0]?.gatewayId;
 
-  // Union accessible models across candidate accounts without duplicating per account
-  // (the composer Account switcher handles picking which Google account backs the session).
+  // Union accessible models across candidate accounts in natural tier order (no per-account
+  // defaultModelId override — mirrors Antigravity's native model picker).
   const byGatewayId = new Map<string, AccessibleGeminiModel>();
   for (const m of preferredModels) {
     byGatewayId.set(m.gatewayId, m);
@@ -443,16 +437,12 @@ function buildDeduplicatedCatalogModels(
     }
   }
 
-  return toProviderModels([...byGatewayId.values()], defaultGatewayId);
+  return toProviderModels([...byGatewayId.values()]);
 }
 
 function buildAccountModels(account: AccountSummary): ProviderModel[] {
   const accessible = buildAccessibleGeminiModels(account.availableModels);
-  const defaultHydrated = account.availableModels.find((m) => m.id === account.defaultModelId);
-  const defaultGatewayId = defaultHydrated
-    ? buildAccessibleGeminiModels([defaultHydrated])[0]?.gatewayId
-    : accessible[0]?.gatewayId;
-  return toProviderModels(accessible, defaultGatewayId);
+  return toProviderModels(accessible);
 }
 
 /**
@@ -478,10 +468,6 @@ function resolveHydratedModelIdForAccount(
     if (byHydrated) {
       return buildAccessibleGeminiModels([byHydrated])[0]?.gatewayId ?? accessible[0]?.gatewayId ?? "gemini-auto";
     }
-  }
-  const defaultHydrated = account.availableModels.find((m) => m.id === account.defaultModelId);
-  if (defaultHydrated) {
-    return buildAccessibleGeminiModels([defaultHydrated])[0]?.gatewayId ?? accessible[0]?.gatewayId ?? "gemini-auto";
   }
   return accessible[0]?.gatewayId ?? "gemini-auto";
 }
@@ -770,8 +756,8 @@ export function createAntigravitlyProvider(
         modeSchema.safeParse(input.config.mode).data ?? "agent";
       const initialEffort: EffortOption =
         input.config.thinkingOption !== undefined
-          ? normalizeEffortOption(input.config.thinkingOption, settings.defaultEffort)
-          : settings.defaultEffort;
+          ? normalizeEffortOption(input.config.thinkingOption, "high")
+          : "high";
 
       const accountChangedOnReopen = Boolean(
         existing && resolvedAccount && existing.accountId !== resolvedAccount.id,
@@ -1254,7 +1240,7 @@ export function createAntigravitlyProvider(
                 effort,
                 featureMode: "auto",
                 onThought(thoughtText) {
-                  if (!settings.showThinking || abort.signal.aborted) return;
+                  if (abort.signal.aborted) return;
                   emit({
                     type: "timeline.item",
                     sessionId,
@@ -1333,7 +1319,7 @@ export function createAntigravitlyProvider(
           totalElapsedSeconds += result.elapsedSeconds;
           turnOutputTokens += estimateTokens(result.text) + estimateTokens(result.thoughts ?? "");
 
-          if (settings.showThinking && result.thoughts) {
+          if (result.thoughts) {
             const reasoningMessage: StoredMessage = {
               id: reasoningId,
               role: "reasoning",
@@ -1644,7 +1630,6 @@ export function createAntigravitlyProvider(
     async function dispatch(input: ProviderInput) {
       if (input.type === "catalog") {
         const models = await listCatalogModels();
-        const settings = await settingsStore.read();
         emit({
           type: "catalog",
           requestId: input.requestId,
@@ -1654,7 +1639,7 @@ export function createAntigravitlyProvider(
             thinkingOptions: [...THINKING_OPTIONS],
             defaultModel: models[0]?.id,
             defaultMode: "agent",
-            defaultThinkingOption: settings.defaultEffort,
+            defaultThinkingOption: "high",
           },
         });
         return;

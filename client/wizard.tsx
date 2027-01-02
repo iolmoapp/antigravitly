@@ -12,6 +12,10 @@ import {
   agyStartLoginRpc,
   agyStartStandaloneLoginRpc,
   connectBrowserAccountsRpc,
+  geminiCancelLoginRpc,
+  geminiCompleteLoginRpc,
+  geminiLoginStatusRpc,
+  geminiStartLoginRpc,
   getProfileScanRpc,
   importCurlAccountRpc,
   inspectCurlRpc,
@@ -26,13 +30,15 @@ import { defaultAccountLabel } from "../shared/email";
 import type { RegisteredAntigravitlyHost } from "./host-registry";
 import { ActionButton, CalloutBanner, StatusBadge, cleanRpcError, fontSizes } from "./ui-helpers";
 
-type WizardMode = "host_sync" | "agy_oauth" | "browser" | "curl";
+type WizardMode = "persistent" | "host_sync" | "agy_oauth" | "browser" | "curl";
 
 interface ConnectionWizardProps {
   theme: PluginTheme;
   compact: boolean;
   platform: HostPlatform;
   agyAvailable: boolean;
+  persistentLoginSupported?: boolean;
+  persistentBrowserName?: string | null;
   peerHosts?: readonly RegisteredAntigravitlyHost[];
   onImportFromPeer?: (sourceServerId: string) => Promise<unknown>;
   onRequestInstallAgy: () => void;
@@ -45,6 +51,8 @@ export function ConnectionWizard({
   compact,
   platform,
   agyAvailable,
+  persistentLoginSupported = false,
+  persistentBrowserName = null,
   peerHosts = [],
   onImportFromPeer,
   onRequestInstallAgy,
@@ -57,16 +65,23 @@ export function ConnectionWizard({
   const queryClient = useQueryClient();
 
   const isDesktopAutoExtractHost = platform === "darwin" || platform === "linux";
-  const initialMode: WizardMode = isDesktopAutoExtractHost
-    ? "browser"
+  const initialMode: WizardMode = persistentLoginSupported
+    ? "persistent"
     : peerHosts.length > 0
       ? "host_sync"
       : platform === "other"
         ? "agy_oauth"
-        : "curl";
+        : isDesktopAutoExtractHost
+          ? "browser"
+          : "curl";
 
   const [mode, setMode] = useState<WizardMode>(initialMode);
   const [modeUserPicked, setModeUserPicked] = useState(false);
+  const [persistentSession, setPersistentSession] = useState<{
+    sessionId: string;
+    browserName: string;
+  } | null>(null);
+  const [persistentLabel, setPersistentLabel] = useState("");
   const [selectedBrowserId, setSelectedBrowserId] = useState<BrowserId | "">("");
   const [selectedProfileDir, setSelectedProfileDir] = useState("");
   const [selectedSlots, setSelectedSlots] = useState<Record<string, { selected: boolean; label: string }>>({});
@@ -98,15 +113,21 @@ export function ConnectionWizard({
   const startStandaloneAgy = useRpc(agyStartStandaloneLoginRpc);
   const completeStandaloneAgy = useRpc(agyCompleteStandaloneLoginRpc);
   const cancelStandaloneAgy = useRpc(agyCancelStandaloneLoginRpc);
+  const startPersistentGemini = useRpc(geminiStartLoginRpc);
+  const getPersistentGeminiStatus = useRpc(geminiLoginStatusRpc);
+  const completePersistentGemini = useRpc(geminiCompleteLoginRpc);
+  const cancelPersistentGemini = useRpc(geminiCancelLoginRpc);
 
   useEffect(() => {
     if (modeUserPicked) return;
-    if (!isDesktopAutoExtractHost) {
+    if (persistentLoginSupported) {
+      setMode("persistent");
+    } else if (!isDesktopAutoExtractHost) {
       if (peerHosts.length > 0) setMode("host_sync");
       else if (platform === "other") setMode("agy_oauth");
       else setMode("curl");
     }
-  }, [isDesktopAutoExtractHost, modeUserPicked, peerHosts.length, platform]);
+  }, [isDesktopAutoExtractHost, modeUserPicked, peerHosts.length, persistentLoginSupported, platform]);
 
   const browsersQuery = useQuery({
     queryKey: ["antigravitly", "browsers"],
@@ -325,6 +346,95 @@ export function ConnectionWizard({
     onError: (err) => setErrorText(cleanRpcError(err)),
   });
 
+  const handlePersistentGeminiConnected = (acc: AccountSummary) => {
+    setErrorText("");
+    setPersistentSession(null);
+    setPersistentLabel("");
+    toast.show(`Signed into Gemini permanently as ${acc.email}.`, { variant: "success" });
+    void queryClient.invalidateQueries({ queryKey: ["antigravitly", "accounts"] });
+    if (!acc.antigravity?.connected) {
+      setPendingAgyAccounts([acc]);
+    } else {
+      onConnected();
+    }
+  };
+
+  const persistentStartMut = useMutation({
+    mutationFn: () =>
+      startPersistentGemini({
+        ...(persistentLabel.trim() ? { label: persistentLabel.trim() } : {}),
+      }),
+    onSuccess: (res) => {
+      setErrorText("");
+      if (res.status === "connected" && res.account) {
+        handlePersistentGeminiConnected(res.account);
+        return;
+      }
+      setPersistentSession({
+        sessionId: res.sessionId,
+        browserName: res.browserName,
+      });
+    },
+    onError: (err) => setErrorText(cleanRpcError(err)),
+  });
+
+  const persistentCompleteMut = useMutation({
+    mutationFn: () => {
+      if (!persistentSession) throw new Error("Start Gemini Sign-In first.");
+      return completePersistentGemini({
+        sessionId: persistentSession.sessionId,
+        label: persistentLabel.trim() || undefined,
+      });
+    },
+    onSuccess: (res) => {
+      handlePersistentGeminiConnected(res.account);
+    },
+    onError: (err) => setErrorText(cleanRpcError(err)),
+  });
+
+  const persistentCancelMut = useMutation({
+    mutationFn: () => {
+      if (!persistentSession) return Promise.resolve({ accepted: true as const });
+      return cancelPersistentGemini({ sessionId: persistentSession.sessionId });
+    },
+    onSuccess: () => {
+      setPersistentSession(null);
+    },
+  });
+
+  useEffect(() => {
+    if (!persistentSession) return;
+    let cancelled = false;
+    let inFlight = false;
+    const { sessionId } = persistentSession;
+
+    const timer = setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      void getPersistentGeminiStatus({ sessionId })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.status === "connected" && res.account) {
+            handlePersistentGeminiConnected(res.account);
+          } else if (res.status === "error") {
+            setPersistentSession(null);
+            setErrorText(res.error || "Gemini sign-in failed.");
+          } else if (res.status === "canceled") {
+            setPersistentSession(null);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [persistentSession, getPersistentGeminiStatus]);
+
   const discoveredAccounts =
     scanQuery.data?.status === "ready" ? scanQuery.data.accounts : [];
   const isScanning = scanMutation.isPending || scanQuery.data?.status === "running";
@@ -387,14 +497,14 @@ export function ConnectionWizard({
       </View>
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        {peerHosts.length > 0 && onImportFromPeer ? (
+        {persistentLoginSupported ? (
           <ActionButton
-            label="Sync from Host"
-            icon="Download"
-            variant={mode === "host_sync" ? "primary" : "secondary"}
+            label="Gemini (Persistent Sign-In)"
+            icon="KeyRound"
+            variant={mode === "persistent" ? "primary" : "secondary"}
             onPress={() => {
               setModeUserPicked(true);
-              setMode("host_sync");
+              setMode("persistent");
               setErrorText("");
             }}
             theme={theme}
@@ -411,6 +521,19 @@ export function ConnectionWizard({
           }}
           theme={theme}
         />
+        {peerHosts.length > 0 && onImportFromPeer ? (
+          <ActionButton
+            label="Sync from Host"
+            icon="Download"
+            variant={mode === "host_sync" ? "primary" : "secondary"}
+            onPress={() => {
+              setModeUserPicked(true);
+              setMode("host_sync");
+              setErrorText("");
+            }}
+            theme={theme}
+          />
+        ) : null}
         {isDesktopAutoExtractHost ? (
           <ActionButton
             label="Browser Discovery"
@@ -426,7 +549,7 @@ export function ConnectionWizard({
         ) : null}
         <ActionButton
           label="Import via Copy as cURL"
-          icon="KeyRound"
+          icon="Terminal"
           variant={mode === "curl" ? "primary" : "secondary"}
           onPress={() => {
             setModeUserPicked(true);
@@ -600,6 +723,96 @@ export function ConnectionWizard({
               theme={theme}
             />
           </View>
+        </View>
+      ) : mode === "persistent" && persistentLoginSupported ? (
+        <View style={{ gap: 12 }}>
+          <CalloutBanner
+            title="Sign In Once for Permanent Gemini Access"
+            message={
+              `Opens a dedicated ${persistentBrowserName ?? "Chromium"} sign-in window isolated from your everyday browser.\n` +
+              "1. Sign in to Google once (passkeys & 2FA work normally).\n" +
+              "2. Antigravitly detects completion, closes the window, and silently refreshes expired cookies in the background (~2s headless, 0 MB idle RAM) — mirroring Antigravity's permanent login."
+            }
+            tone="neutral"
+            theme={theme}
+          />
+
+          {!persistentSession ? (
+            <View style={{ gap: 10 }}>
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm }}>
+                  Display Name (optional)
+                </Text>
+                <TextInput
+                  accessibilityLabel="Account display name"
+                  value={persistentLabel}
+                  onChangeText={setPersistentLabel}
+                  placeholder="e.g. Personal or Work"
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    color: colors.foreground,
+                    backgroundColor: colors.surface0,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    fontSize: sizes.sm,
+                  }}
+                />
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label={
+                    persistentStartMut.isPending
+                      ? "Opening Sign-In Window..."
+                      : "Sign In with Google (Persistent)"
+                  }
+                  icon="KeyRound"
+                  variant="primary"
+                  disabled={persistentStartMut.isPending}
+                  onPress={() => persistentStartMut.mutate()}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          ) : (
+            <View
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: colors.accent,
+                backgroundColor: colors.surface0,
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: sizes.base, fontWeight: "600" }}>
+                Waiting for Google Sign-In in {persistentSession.browserName}...
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: sizes.sm, lineHeight: 19 }}>
+                Finish signing in to Gemini in the opened window. On macOS &amp; Linux, Antigravitly
+                finishes automatically and closes the window; on Windows (or if you prefer), click
+                Complete Sign-In once Gemini finishes loading.
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  label={persistentCompleteMut.isPending ? "Completing..." : "Complete Sign-In"}
+                  icon="Check"
+                  variant="primary"
+                  disabled={persistentCompleteMut.isPending}
+                  onPress={() => persistentCompleteMut.mutate()}
+                  theme={theme}
+                />
+                <ActionButton
+                  label="Cancel"
+                  disabled={persistentCancelMut.isPending}
+                  onPress={() => persistentCancelMut.mutate()}
+                  theme={theme}
+                />
+              </View>
+            </View>
+          )}
         </View>
       ) : mode === "host_sync" && peerHosts.length > 0 && onImportFromPeer ? (
         <View style={{ gap: 12 }}>
